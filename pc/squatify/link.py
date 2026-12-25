@@ -250,6 +250,9 @@ class Link:
             self.events.put(("button", words[1], words[2] == "1"))
         elif kind == "K":
             self.events.put(("knob", int(words[1])))
+        elif kind == "N":
+            if not self.connected:      # once for each connection
+                log.info("From the speaker: %s", " ".join(words[1:]))
         elif kind == "H":
             self.max_jpeg = int(words[4])
             if not self.connected:

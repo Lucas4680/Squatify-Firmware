@@ -29,6 +29,8 @@
 //   R <sequence>                      picture received
 //   D <sequence> <decode us> <total us> <ok>   picture on the screen
 //   B <button> <1 or 0>, K <clicks>   see controls.h
+//   N <text>                          something the user should know, sent
+//                                     before the answer to a hello
 
 #pragma once
 
