@@ -25,6 +25,7 @@
 #include "esp_jpeg_dec.h"
 
 #include "pc_link.h"
+#include "screen_check.h"
 #include "ui_config.h"
 
 
@@ -363,6 +364,9 @@ static void display_task(void *arg)
 
 esp_err_t display_init(void)
 {
+    // Needs the pins for itself, so it comes first.
+    screen_check_run();
+
     ESP_RETURN_ON_ERROR(backlight_init(), TAG, "backlight");
     ESP_RETURN_ON_ERROR(panel_init(), TAG, "bus");
     ESP_RETURN_ON_ERROR(panel_configure(s_orientation), TAG, "setup");

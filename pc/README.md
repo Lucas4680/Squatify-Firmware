@@ -58,6 +58,7 @@ recently played first.
 
 | What | Where |
 |---|---|
+| Screen stays black | the lines "From the speaker" in `app.log`: the speaker tests the screen's wiring each time it starts |
 | Picture upside down | `screen_flip` in `config.json` |
 | Colours look like a negative | `screen_invert` in `config.json` |
 | Red and blue swapped | `screen_swap_red_blue` in `config.json` |

@@ -14,9 +14,11 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 
 #include "display.h"
+#include "screen_check.h"
 #include "status_light.h"
 #include "ui_config.h"
 
@@ -237,6 +239,45 @@ static void handle_picture(const header_t *header)
 }
 
 
+static const char *start_reason(void)
+{
+    switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:
+        return "power on";
+    case ESP_RST_BROWNOUT:
+    case ESP_RST_PWR_GLITCH:
+        return "the supply voltage dropped";
+    case ESP_RST_PANIC:
+    case ESP_RST_CPU_LOCKUP:
+        return "the program crashed";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+        return "the program hung";
+    case ESP_RST_SW:
+    case ESP_RST_EXT:
+    case ESP_RST_USB:
+    case ESP_RST_JTAG:
+        return "reset or flashed";
+    default:
+        return "unknown reason";
+    }
+}
+
+
+// What the app shows when it connects: helps to find faults without having
+// to read the log.
+static void send_notes(void)
+{
+    pc_link_send_event("N Speaker started %u s ago: %s", (unsigned)(now_ms() / 1000),
+                       start_reason());
+
+    for (int i = 0; i < screen_check_note_count(); i++) {
+        pc_link_send_event("N %s", screen_check_note(i));
+    }
+}
+
+
 static void handle_message(const header_t *header)
 {
     if (header->type == MSG_PICTURE) {
@@ -272,6 +313,7 @@ static void handle_message(const header_t *header)
 
     case MSG_HELLO:
         ESP_LOGI(TAG, "PC app connected");
+        send_notes();
         pc_link_send_event("H %d %d %d %u", PC_LINK_PROTOCOL, LCD_WIDTH, LCD_HEIGHT,
                            (unsigned)display_max_jpeg_bytes());
         break;

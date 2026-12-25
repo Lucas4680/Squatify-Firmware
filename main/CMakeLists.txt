@@ -5,6 +5,7 @@ idf_component_register(
         "display.c"
         "max98390.c"
         "pc_link.c"
+        "screen_check.c"
         "speaker_dsp.c"
         "status_light.c"
     INCLUDE_DIRS
