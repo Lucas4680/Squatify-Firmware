@@ -54,6 +54,10 @@ enum {
 
 #define MAX_JPEG_HEADER         700
 
+// Nothing the PC sends is longer than the largest picture. A header that
+// promises more is damaged or made up, and is not believed.
+#define LONGEST_MESSAGE         (PREFIX_SIZE + JPEG_MAX_BYTES)
+
 // Time of the last good message, in milliseconds since start. 0 = none yet.
 static volatile uint32_t s_last_message_ms = 0;
 
@@ -175,6 +179,13 @@ static bool read_exactly(uint8_t *dst, size_t len)
 }
 
 
+static uint32_t message_length(const uint8_t *h)
+{
+    return (uint32_t)h[6] | ((uint32_t)h[7] << 8) |
+           ((uint32_t)h[8] << 16) | ((uint32_t)h[9] << 24);
+}
+
+
 static bool header_is_valid(const uint8_t *h)
 {
     uint16_t sum = 0;
@@ -184,7 +195,8 @@ static bool header_is_valid(const uint8_t *h)
     }
 
     return h[0] == 'S' && h[1] == 'Q' &&
-           (uint16_t)(h[10] | (h[11] << 8)) == (uint16_t)(sum ^ 0x5AA5);
+           (uint16_t)(h[10] | (h[11] << 8)) == (uint16_t)(sum ^ 0x5AA5) &&
+           message_length(h) <= LONGEST_MESSAGE;
 }
 
 
@@ -210,8 +222,7 @@ static void read_header(header_t *header)
         if (have == HEADER_SIZE) {
             header->type = h[2];
             header->sequence = (uint16_t)(h[4] | (h[5] << 8));
-            header->length = (uint32_t)h[6] | ((uint32_t)h[7] << 8) |
-                             ((uint32_t)h[8] << 16) | ((uint32_t)h[9] << 24);
+            header->length = message_length(h);
             return;
         }
     }
@@ -285,13 +296,16 @@ static void handle_picture(const header_t *header)
         return;
     }
 
-    const size_t total = s_left_header + left + s_right_header + right;
+    // Compared in two steps, so that no sum can run over and look small.
+    const size_t space = display_max_picture_bytes();
+    const size_t headers = s_left_header + s_right_header;
+    const bool fits = headers <= space && left + right <= space - headers;
 
     // Waits while the screen is still busy with earlier pictures. Nothing is
     // lost meanwhile: the USB hardware makes the PC wait.
     picture_t *picture = NULL;
 
-    if (number == s_headers_number && total <= display_max_picture_bytes()) {
+    if (number == s_headers_number && fits) {
         picture = display_get_empty_picture();
     }
 

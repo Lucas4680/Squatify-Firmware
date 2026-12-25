@@ -7,7 +7,8 @@
 //   byte 2       type
 //   byte 3       0
 //   byte 4..5    sequence number, low byte first
-//   byte 6..9    length of the data that follows, low byte first
+//   byte 6..9    length of the data that follows, low byte first; at most
+//                JPEG_MAX_BYTES (ui_config.h) and 4
 //   byte 10..11  check: sum of bytes 0..9, exclusive-or 0x5AA5
 //   byte 12..    data
 //
