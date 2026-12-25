@@ -61,6 +61,7 @@ static QueueHandle_t s_empty = NULL;
 static QueueHandle_t s_ready = NULL;
 
 static volatile uint8_t s_backlight = LCD_DEFAULT_BACKLIGHT;
+static bool s_backlight_ready = false;
 
 // Bit 0 flip, bit 1 invert, bit 2 swap red and blue. Applied by the display
 // task, the only one that talks to the panel.
@@ -95,7 +96,11 @@ static esp_err_t backlight_init(void)
         .hpoint = 0,
     };
 
-    return ledc_channel_config(&channel_cfg);
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel_cfg), TAG, "backlight pin");
+
+    s_backlight_ready = true;
+
+    return ESP_OK;
 }
 
 
@@ -103,7 +108,7 @@ static void backlight_apply(uint8_t level)
 {
     static int applied = -1;
 
-    if (level == applied) {
+    if (level == applied || !s_backlight_ready) {
         return;
     }
 
@@ -367,7 +372,12 @@ esp_err_t display_init(void)
     // Needs the pins for itself, so it comes first.
     screen_check_run();
 
-    ESP_RETURN_ON_ERROR(backlight_init(), TAG, "backlight");
+    // Do not push current into a short. A pin that is left alone means full
+    // brightness, as soon as the short is gone.
+    if (!screen_check_backlight_shorted()) {
+        ESP_RETURN_ON_ERROR(backlight_init(), TAG, "backlight");
+    }
+
     ESP_RETURN_ON_ERROR(panel_init(), TAG, "bus");
     ESP_RETURN_ON_ERROR(panel_configure(s_orientation), TAG, "setup");
 

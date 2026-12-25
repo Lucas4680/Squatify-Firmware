@@ -54,6 +54,8 @@ static const screen_pin_t PINS[] = {
 static char s_notes[MAX_NOTES][NOTE_SIZE];
 static int s_note_count = 0;
 
+static bool s_backlight_shorted = false;
+
 
 static void add_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -226,8 +228,9 @@ static void clock_pulse(void)
 
 
 // Ask the panel for its ID. The answer comes back on SDA. While the panel is
-// not driving SDA, the pull resistor decides what is read. CS and DC have to
-// be low for the panel to listen; anything else is for panel_is_silent().
+// not driving SDA, a pull resistor decides what is read: ours, or a stronger
+// one on the board. CS and DC have to be low for the panel to listen;
+// anything else is for panel_still_answers().
 static uint32_t read_panel_id(gpio_pull_mode_t pull, int cs, int dc)
 {
     gpio_set_level(LCD_CS_GPIO, (uint32_t)cs);
@@ -270,25 +273,27 @@ static uint32_t read_panel_id(gpio_pull_mode_t pull, int cs, int dc)
 }
 
 
-static bool panel_is_silent(int cs, int dc)
+// Compares with the ID and not with an idle line, because what an idle line
+// reads as depends on the resistors on the board.
+static bool panel_still_answers(uint32_t id, int cs, int dc)
 {
-    return read_panel_id(GPIO_PULLUP_ONLY, cs, dc) == 0xFFFFFF &&
-           read_panel_id(GPIO_PULLDOWN_ONLY, cs, dc) == 0;
+    return read_panel_id(GPIO_PULLUP_ONLY, cs, dc) == id &&
+           read_panel_id(GPIO_PULLDOWN_ONLY, cs, dc) == id;
 }
 
 
 // The panel answers, but an open wire may just happen to float at the right
 // level. So each of these is also set to the level at which the panel must
 // not answer.
-static bool check_control_wires(void)
+static bool check_control_wires(uint32_t id)
 {
-    const bool cs_ok = panel_is_silent(1, 0);
-    const bool dc_ok = panel_is_silent(0, 1);
+    const bool cs_ok = !panel_still_answers(id, 1, 0);
+    const bool dc_ok = !panel_still_answers(id, 0, 1);
 
     drive(LCD_RES_GPIO, 0);
     esp_rom_delay_us(DRIVE_SETTLE_US);
 
-    const bool res_ok = panel_is_silent(0, 0);
+    const bool res_ok = !panel_still_answers(id, 0, 0);
 
     if (!cs_ok) {
         add_note("CS looks unconnected");
@@ -318,13 +323,17 @@ static void check_panel_answers(void)
     const uint32_t id_up = read_panel_id(GPIO_PULLUP_ONLY, 0, 0);
     const uint32_t id_down = read_panel_id(GPIO_PULLDOWN_ONLY, 0, 0);
 
-    if (id_up == id_down && id_up != 0 && id_up != 0xFFFFFF) {
-        if (check_control_wires()) {
+    // All ones or all zeros is a line that nobody drives.
+    const bool up_idle = id_up == 0 || id_up == 0xFFFFFF;
+    const bool down_idle = id_down == 0 || id_down == 0xFFFFFF;
+
+    if (id_up == id_down && !up_idle) {
+        if (check_control_wires(id_up)) {
             add_note("The screen answers (ID %06lx): power and all signal wires are fine",
                      (unsigned long)id_up);
         }
     }
-    else if (id_up == 0xFFFFFF && id_down == 0) {
+    else if (up_idle && down_idle) {
         add_note("The screen does not answer: check VCC, GND, SCL, SDA, CS, DC and RES");
     }
     else {
@@ -355,7 +364,9 @@ void screen_check_run(void)
     // With a short, the other tests would only repeat it in other words.
     const uint32_t led = 1u << (PIN_COUNT - 1);
 
-    if ((stuck & led) == 0 && !bridged) {
+    s_backlight_shorted = (stuck & led) != 0;
+
+    if (!s_backlight_shorted && !bridged) {
         check_backlight_wire();
     }
 
@@ -367,6 +378,12 @@ void screen_check_run(void)
         gpio_set_drive_capability(PINS[i].gpio, GPIO_DRIVE_CAP_DEFAULT);
         gpio_reset_pin(PINS[i].gpio);
     }
+}
+
+
+bool screen_check_backlight_shorted(void)
+{
+    return s_backlight_shorted;
 }
 
 
