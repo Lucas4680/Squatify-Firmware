@@ -81,8 +81,9 @@ class Windows:
                 return s
         return None
 
-    def command(self, app, what):
-        """what: next, previous, toggle. True if there was someone to ask."""
+    def command(self, app, what, refused):
+        """what: next, previous, toggle. True if there was someone to ask.
+        refused() is called, in another thread, if the player says no."""
         session = self._handles.get(app)
         if session is None or self._loop is None:
             return False
@@ -90,8 +91,14 @@ class Windows:
                 "toggle": session.try_toggle_play_pause_async}[what]
 
         async def run():
-            if not await call():
+            try:
+                done = await call()
+            except OSError as err:
+                log.debug("%s: %s", app, err)
+                done = False
+            if not done:
                 log.info("%s did not accept '%s'", app, what)
+                refused()
 
         asyncio.run_coroutine_threadsafe(run(), self._loop)
         return True

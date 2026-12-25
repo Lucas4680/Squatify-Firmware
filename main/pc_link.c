@@ -17,7 +17,9 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 
+#include "controls.h"
 #include "display.h"
+#include "panel.h"
 #include "screen_check.h"
 #include "status_light.h"
 #include "ui_config.h"
@@ -44,7 +46,13 @@ enum {
     MSG_KEEP_ALIVE = 4,
     MSG_SCREEN_SETUP = 5,
     MSG_HELLO = 6,
+    MSG_JPEG_HEADERS = 7,
 };
+
+// Pictures and JPEG headers both start with a number and a length.
+#define PREFIX_SIZE             4
+
+#define MAX_JPEG_HEADER         700
 
 // Time of the last good message, in milliseconds since start. 0 = none yet.
 static volatile uint32_t s_last_message_ms = 0;
@@ -210,27 +218,111 @@ static void read_header(header_t *header)
 }
 
 
+// The JPEG headers that the pictures belong to.
+static uint8_t s_jpeg_headers[2 * MAX_JPEG_HEADER];
+static size_t s_left_header = 0;
+static size_t s_right_header = 0;
+static int s_headers_number = -1;
+
+
+// The number and the length that a picture and the JPEG headers start with.
+// Returns false when the message makes no sense.
+static bool read_prefix(const header_t *header, int *number, size_t *left, size_t *right)
+{
+    uint8_t prefix[PREFIX_SIZE];
+
+    if (header->length < PREFIX_SIZE || !read_exactly(prefix, PREFIX_SIZE)) {
+        return false;
+    }
+
+    const size_t rest = header->length - PREFIX_SIZE;
+
+    *number = prefix[0];
+    *left = (size_t)(prefix[2] | (prefix[3] << 8));
+    *right = rest - *left;
+
+    if (*left > rest) {
+        read_exactly(NULL, rest);
+        return false;
+    }
+
+    return true;
+}
+
+
+static void handle_jpeg_headers(const header_t *header)
+{
+    int number = 0;
+    size_t left = 0;
+    size_t right = 0;
+
+    s_headers_number = -1;
+
+    if (!read_prefix(header, &number, &left, &right)) {
+        return;
+    }
+
+    if (left + right > sizeof(s_jpeg_headers)) {
+        read_exactly(NULL, left + right);
+        return;
+    }
+
+    if (read_exactly(s_jpeg_headers, left + right)) {
+        s_left_header = left;
+        s_right_header = right;
+        s_headers_number = number;
+    }
+}
+
+
 static void handle_picture(const header_t *header)
 {
+    int number = 0;
+    size_t left = 0;
+    size_t right = 0;
+
+    if (!read_prefix(header, &number, &left, &right)) {
+        return;
+    }
+
+    const size_t total = s_left_header + left + s_right_header + right;
+
     // Waits while the screen is still busy with earlier pictures. Nothing is
     // lost meanwhile: the USB hardware makes the PC wait.
     picture_t *picture = NULL;
 
-    if (header->length > 0 && header->length <= display_max_jpeg_bytes()) {
+    if (number == s_headers_number && total <= display_max_picture_bytes()) {
         picture = display_get_empty_picture();
     }
 
     if (picture == NULL) {
-        read_exactly(NULL, header->length);
+        read_exactly(NULL, left + right);
+
+        // Not shown. The PC then sends the headers again.
+        pc_link_send_event("D %u 0 0 0 0 %u", (unsigned)header->sequence,
+                           (unsigned)panel_period_us());
         return;
     }
 
-    if (!read_exactly(picture->data, header->length)) {
+    // Put the two files together again.
+    uint8_t *at = picture->data;
+
+    memcpy(at, s_jpeg_headers, s_left_header);
+    at += s_left_header;
+    bool ok = read_exactly(at, left);
+    at += left;
+
+    memcpy(at, s_jpeg_headers + s_left_header, s_right_header);
+    at += s_right_header;
+    ok = ok && read_exactly(at, right);
+
+    if (!ok) {
         display_return_picture(picture);
         return;
     }
 
-    picture->length = header->length;
+    picture->left_bytes = s_left_header + left;
+    picture->right_bytes = s_right_header + right;
     picture->sequence = header->sequence;
 
     pc_link_send_event("R %u", (unsigned)header->sequence);
@@ -275,6 +367,14 @@ static void send_notes(void)
     for (int i = 0; i < screen_check_note_count(); i++) {
         pc_link_send_event("N %s", screen_check_note(i));
     }
+
+    if (panel_note()[0] != '\0') {
+        pc_link_send_event("N %s", panel_note());
+    }
+
+    for (int i = 0; controls_note(i) != NULL; i++) {
+        pc_link_send_event("N %s", controls_note(i));
+    }
 }
 
 
@@ -282,6 +382,11 @@ static void handle_message(const header_t *header)
 {
     if (header->type == MSG_PICTURE) {
         handle_picture(header);
+        return;
+    }
+
+    if (header->type == MSG_JPEG_HEADERS) {
+        handle_jpeg_headers(header);
         return;
     }
 
@@ -308,14 +413,16 @@ static void handle_message(const header_t *header)
         break;
 
     case MSG_SCREEN_SETUP:
-        display_set_orientation((data[0] & 1) != 0, (data[0] & 2) != 0, (data[0] & 4) != 0);
+        display_set_options((data[0] & 1) != 0, (data[0] & 2) != 0, (data[0] & 4) != 0,
+                            (data[0] & 8) != 0);
         break;
 
     case MSG_HELLO:
         ESP_LOGI(TAG, "PC app connected");
         send_notes();
-        pc_link_send_event("H %d %d %d %u", PC_LINK_PROTOCOL, LCD_WIDTH, LCD_HEIGHT,
-                           (unsigned)display_max_jpeg_bytes());
+        pc_link_send_event("H %d %d %d %u %u %d", PC_LINK_PROTOCOL, PANEL_WIDTH, PANEL_HEIGHT,
+                           (unsigned)display_max_picture_bytes(), (unsigned)panel_period_us(),
+                           LCD_DEFAULT_TURNED);
         break;
 
     default:

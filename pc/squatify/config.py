@@ -32,10 +32,12 @@ DEFAULTS = {
     # Leave empty to find the port by its USB ID, or for example "COM7".
     "serial_port": "",
 
-    # Screen corrections.
-    "screen_flip": False,
-    "screen_invert": True,
-    "screen_swap_red_blue": False,
+    # Corrections, should a screen show things in another way.
+    "turn_screen": False,           # by 180 degrees
+    "invert_colours": False,
+    "swap_red_blue": False,
+    # Run the screen at full speed even if the speaker cannot test it.
+    "fast_screen": False,
 
     # Also show what a browser or another player plays while Spotify is not.
     "show_other_players": True,
@@ -47,7 +49,11 @@ DEFAULTS = {
     "picture_delay_ms": 0,
 }
 
-STATE_DEFAULTS = {"brightness": 80, "visuals": 100, "light": 60}
+# These corrected an earlier firmware, and would now do harm.
+OUTDATED = {"screen_flip", "screen_invert", "screen_swap_red_blue"}
+
+# record: 0 shows the ring, 1 the record.
+STATE_DEFAULTS = {"brightness": 80, "visuals": 100, "light": 60, "record": 0}
 
 
 def _read_json(path, fallback):
@@ -74,7 +80,9 @@ def load():
     config = dict(DEFAULTS)
     given = _read_json(CONFIG_FILE, {})
     for key, value in given.items():
-        if key not in DEFAULTS:
+        if key in OUTDATED:
+            log.debug("config.json: '%s' is no longer needed", key)
+        elif key not in DEFAULTS:
             log.warning("config.json: '%s' is not a setting", key)
         elif isinstance(value, bool) != isinstance(DEFAULTS[key], bool):
             log.warning("config.json: '%s' has the wrong kind of value", key)

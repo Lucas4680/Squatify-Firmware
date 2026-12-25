@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -14,6 +15,8 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
 
 #include "pc_link.h"
 #include "ui_config.h"
@@ -23,23 +26,50 @@ static const char *TAG = "CONTROLS";
 
 #define SCAN_PERIOD_MS          2
 
-// A button has to read the same this many times in a row (contacts bounce).
-#define BUTTON_STABLE_READS     4
+// Contacts bounce. A new state has to be read this many times in a row, and
+// after a change was reported, the button is left alone for a moment.
+#define BUTTON_STABLE_READS     2
+#define BUTTON_LOCK_MS          30
+
+// A state that lasts this long is not a finger any more. It becomes the
+// button's state of rest.
+#define BUTTON_REST_MS          20000
+
+// How long the pins are watched at start-up to learn their state of rest.
+#define SETTLE_FAST_MS          2
+#define SETTLE_SLOW_MS          30
 
 // The hardware counter starts over at its limit, so it is cleared long
 // before that.
 #define COUNTER_LIMIT           30000
 #define COUNTER_CLEAR_AT        15000
 
+// After this long without a count, the knob is at rest.
+#define KNOB_REST_MS            400
+
 #define CONTROLS_TASK_STACK     3072
 #define CONTROLS_TASK_PRIORITY  6
 
 
+// What a pin is connected to.
+typedef enum {
+    PIN_OPEN,
+    PIN_GND,
+    PIN_3V3,
+    PIN_UNCLEAR,
+} pin_state_t;
+
 typedef struct {
     const char *name;
     int gpio;
+    bool slow;              // a capacitor on the wire: cannot be read both ways
+    int level_pulled_up;
+    pin_state_t rest;
+    pin_state_t state;
+    pin_state_t candidate;
+    uint8_t candidate_reads;
+    uint32_t changed_ms;
     bool pressed;
-    uint8_t changed_reads;
 } button_t;
 
 static button_t s_buttons[] = {
@@ -53,7 +83,7 @@ static button_t s_buttons[] = {
     { .name = "knob",   .gpio = BTN_KNOB_GPIO },
 };
 
-#define BUTTON_COUNT            (sizeof(s_buttons) / sizeof(s_buttons[0]))
+#define BUTTON_COUNT            ((int)(sizeof(s_buttons) / sizeof(s_buttons[0])))
 
 static pcnt_unit_handle_t s_counter = NULL;
 
@@ -61,24 +91,222 @@ static pcnt_unit_handle_t s_counter = NULL;
 // ============================================================
 // BUTTONS
 // ============================================================
+//
+// A button connects its pin to something else while it is pressed. That is
+// usually GND, but it does not have to be, so each pin is read twice: while a
+// resistor inside the ESP32 pulls it up, and while one pulls it down. A pin
+// with nothing on it follows the resistor. A connected pin does not:
+//
+//   pulled up reads low      connected to GND
+//   pulled down reads high   connected to 3.3 V
+//
+// A button is pressed when its pin is not in its state of rest. The two
+// reads are one scan apart, so the pin has 2 ms to follow the resistor.
 
-static void button_scan(button_t *button)
+static uint32_t now_ms(void)
 {
-    const bool level_pressed = gpio_get_level(button->gpio) == BUTTON_PRESSED_LEVEL;
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
-    if (level_pressed == button->pressed) {
-        button->changed_reads = 0;
-        return;
+
+static const char *state_name(pin_state_t state)
+{
+    switch (state) {
+    case PIN_GND:
+        return "GND";
+    case PIN_3V3:
+        return "3V3";
+    default:
+        return "open";
+    }
+}
+
+
+static pin_state_t classify(int level_pulled_up, int level_pulled_down)
+{
+    if (level_pulled_up && !level_pulled_down) {
+        return PIN_OPEN;
     }
 
-    if (++button->changed_reads < BUTTON_STABLE_READS) {
-        return;
+    if (!level_pulled_up && !level_pulled_down) {
+        return PIN_GND;
     }
 
-    button->changed_reads = 0;
-    button->pressed = level_pressed;
+    // Low when pulled up and high when pulled down: it changed in between.
+    return level_pulled_up ? PIN_3V3 : PIN_UNCLEAR;
+}
 
-    pc_link_send_event("B %s %d", button->name, level_pressed ? 1 : 0);
+
+static void pull(const button_t *button, bool up)
+{
+    gpio_set_pull_mode(button->gpio, up ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
+}
+
+
+static void button_update(button_t *button, pin_state_t state)
+{
+    const uint32_t now = now_ms();
+
+    if (state != button->state && state != PIN_UNCLEAR) {
+
+        button->candidate_reads = state == button->candidate ? button->candidate_reads + 1 : 1;
+        button->candidate = state;
+
+        if (button->candidate_reads >= BUTTON_STABLE_READS &&
+            now - button->changed_ms >= BUTTON_LOCK_MS) {
+            button->state = state;
+            button->changed_ms = now;
+            button->candidate_reads = 0;
+        }
+    }
+    else {
+        button->candidate_reads = 0;
+    }
+
+    // No button connects its pin to something when it is let go. So a pin
+    // that is open is always at rest, also when the button was held down
+    // while the speaker started.
+    if (button->state == PIN_OPEN || now - button->changed_ms >= BUTTON_REST_MS) {
+        button->rest = button->state;
+    }
+
+    const bool pressed = button->state != button->rest;
+
+    if (pressed != button->pressed) {
+        button->pressed = pressed;
+        pc_link_send_event("B %s %d %s", button->name, pressed ? 1 : 0,
+                           state_name(button->state));
+    }
+}
+
+
+static void buttons_scan(void)
+{
+    static bool pulled_up = true;
+
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+
+        button_t *button = &s_buttons[i];
+        const int level = gpio_get_level(button->gpio);
+
+        if (button->slow) {
+            // Always pulled up: only a connection to GND can be seen.
+            if (pulled_up) {
+                button_update(button, level ? PIN_OPEN : PIN_GND);
+            }
+            continue;
+        }
+
+        if (pulled_up) {
+            button->level_pulled_up = level;
+        }
+        else {
+            button_update(button, classify(button->level_pulled_up, level));
+        }
+
+        pull(button, !pulled_up);
+    }
+
+    pulled_up = !pulled_up;
+}
+
+
+static esp_err_t buttons_init(void)
+{
+    uint64_t mask = 0;
+
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+        mask |= 1ULL << s_buttons[i].gpio;
+    }
+
+    const gpio_config_t cfg = {
+        .pin_bit_mask = mask,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "button pins");
+
+    vTaskDelay(pdMS_TO_TICKS(SETTLE_SLOW_MS));
+
+    // Pull each pin down and then up again. A pin that is still on its way
+    // after 2 ms has a capacitor on it.
+    for (int up = 0; up <= 1; up++) {
+
+        int early[BUTTON_COUNT];
+
+        for (int i = 0; i < BUTTON_COUNT; i++) {
+            s_buttons[i].level_pulled_up = gpio_get_level(s_buttons[i].gpio);
+            pull(&s_buttons[i], up != 0);
+        }
+
+        esp_rom_delay_us(SETTLE_FAST_MS * 1000);
+
+        for (int i = 0; i < BUTTON_COUNT; i++) {
+            early[i] = gpio_get_level(s_buttons[i].gpio);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(SETTLE_SLOW_MS));
+
+        for (int i = 0; i < BUTTON_COUNT; i++) {
+
+            button_t *button = &s_buttons[i];
+            const int late = gpio_get_level(button->gpio);
+
+            button->slow = button->slow || early[i] != late;
+
+            if (!up) {
+                button->state = classify(button->level_pulled_up, late);
+            }
+        }
+    }
+
+    const uint32_t now = now_ms();
+
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+
+        button_t *button = &s_buttons[i];
+
+        if (button->state == PIN_UNCLEAR || (button->slow && button->state == PIN_3V3)) {
+            button->state = PIN_OPEN;
+        }
+
+        button->rest = button->state;
+        button->changed_ms = now;
+    }
+
+    for (int i = 0; controls_note(i) != NULL; i++) {
+        ESP_LOGW(TAG, "%s", controls_note(i));
+    }
+
+    return ESP_OK;
+}
+
+
+// Written anew each time: a button that was only held down while the speaker
+// started is fine as soon as it was let go.
+const char *controls_note(int index)
+{
+    static char text[96];
+
+    for (int i = 0; i < BUTTON_COUNT; i++) {
+
+        const button_t *button = &s_buttons[i];
+
+        if (button->rest == PIN_OPEN || button->slow || index-- > 0) {
+            continue;
+        }
+
+        snprintf(text, sizeof(text),
+                 "Button %s (GPIO %d) is always connected to %s: use two legs that are diagonal",
+                 button->name, button->gpio, button->rest == PIN_GND ? "GND" : "3.3 V");
+
+        return text;
+    }
+
+    return NULL;
 }
 
 
@@ -146,18 +374,13 @@ static esp_err_t knob_init(void)
 }
 
 
-// Division that rounds down for negative numbers too.
-static int floor_div(int a, int b)
-{
-    const int q = a / b;
-
-    return (a % b != 0 && a < 0) ? q - 1 : q;
-}
-
-
 static void knob_scan(void)
 {
-    static int clicks_reported = 0;
+    // The count at which the last click was reported.
+    static int reported_at = 0;
+
+    static int last_count = 0;
+    static uint32_t moved_ms = 0;
 
     int count = 0;
 
@@ -165,21 +388,32 @@ static void knob_scan(void)
         return;
     }
 
-    // A click counts when the knob is past the halfway point to it, so a
-    // knob resting on a click never flickers between two values.
-    const int clicks = floor_div(count + KNOB_COUNTS_PER_CLICK / 2, KNOB_COUNTS_PER_CLICK);
-    const int turned = clicks - clicks_reported;
+    if (count != last_count) {
+        last_count = count;
+        moved_ms = now_ms();
+    }
+
+    // Only a whole click away from there counts, so a contact that flickers
+    // while the knob rests does nothing. Rounds towards zero.
+    const int turned = (count - reported_at) / KNOB_COUNTS_PER_CLICK;
 
     if (turned != 0) {
-        clicks_reported = clicks;
+        reported_at += turned * KNOB_COUNTS_PER_CLICK;
         pc_link_send_event("K %d", KNOB_REVERSED ? -turned : turned);
     }
 
-    // Start over from zero while the knob rests exactly on a click.
-    if ((count > COUNTER_CLEAR_AT || count < -COUNTER_CLEAR_AT) &&
-        count % KNOB_COUNTS_PER_CLICK == 0) {
+    if (now_ms() - moved_ms < KNOB_REST_MS) {
+        return;
+    }
+
+    // The knob snaps into place, so where it rests is a whole click. If a
+    // count got lost on the way, this puts it right again.
+    reported_at = count;
+
+    if (count > COUNTER_CLEAR_AT || count < -COUNTER_CLEAR_AT) {
         pcnt_unit_clear_count(s_counter);
-        clicks_reported = 0;
+        reported_at = 0;
+        last_count = 0;
     }
 }
 
@@ -200,10 +434,7 @@ static void controls_task(void *arg)
 
     while (1) {
 
-        for (size_t i = 0; i < BUTTON_COUNT; i++) {
-            button_scan(&s_buttons[i]);
-        }
-
+        buttons_scan();
         knob_scan();
 
         vTaskDelayUntil(&last_wake, period);
@@ -213,41 +444,15 @@ static void controls_task(void *arg)
 
 esp_err_t controls_init(void)
 {
-    uint64_t mask = 0;
-
-    for (size_t i = 0; i < BUTTON_COUNT; i++) {
-        mask |= 1ULL << s_buttons[i].gpio;
-    }
-
-    const gpio_config_t cfg = {
-        .pin_bit_mask = mask,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = BUTTON_PRESSED_LEVEL ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE,
-        .pull_down_en = BUTTON_PRESSED_LEVEL ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-
-    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "button pins");
-
+    ESP_RETURN_ON_ERROR(buttons_init(), TAG, "buttons");
     ESP_RETURN_ON_ERROR(knob_init(), TAG, "knob");
-
-    // A button that reads pressed all the time is a wiring problem, and the
-    // log is the easiest place to see it.
-    vTaskDelay(pdMS_TO_TICKS(5));
-
-    for (size_t i = 0; i < BUTTON_COUNT; i++) {
-        if (gpio_get_level(s_buttons[i].gpio) == BUTTON_PRESSED_LEVEL) {
-            ESP_LOGW(TAG, "Button '%s' (GPIO %d) already reads pressed at start-up",
-                     s_buttons[i].name, s_buttons[i].gpio);
-        }
-    }
 
     if (xTaskCreatePinnedToCore(controls_task, "controls", CONTROLS_TASK_STACK, NULL,
                                 CONTROLS_TASK_PRIORITY, NULL, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "%u buttons and the knob are ready", (unsigned)BUTTON_COUNT);
+    ESP_LOGI(TAG, "%d buttons and the knob are ready", BUTTON_COUNT);
 
     return ESP_OK;
 }

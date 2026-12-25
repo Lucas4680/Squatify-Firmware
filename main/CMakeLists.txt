@@ -4,6 +4,7 @@ idf_component_register(
         "controls.c"
         "display.c"
         "max98390.c"
+        "panel.c"
         "pc_link.c"
         "screen_check.c"
         "speaker_dsp.c"
@@ -19,12 +20,11 @@ idf_component_register(
         esp_driver_pcnt
         esp_driver_rmt
         esp_driver_spi
-        esp_lcd
         esp_new_jpeg
         esp_timer
         usb_device_uac
     EMBED_FILES
-        "assets/standby.jpg"
+        "assets/standby.pic"
     LDFRAGMENTS
         "linker.lf"
 )

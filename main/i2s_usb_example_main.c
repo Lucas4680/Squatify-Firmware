@@ -18,6 +18,7 @@
 #include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_timer.h"
+#include "soc/rtc.h"
 
 #include "usb_device_uac.h"
 
@@ -885,6 +886,27 @@ static void warn_if_failed(esp_err_t err, const char *what)
 }
 
 
+// Unless the project configuration says otherwise, the ESP32-S3 runs at only
+// 160 MHz. Showing 50 pictures per second next to the audio needs all of its
+// 240 MHz. This is done here and not only in sdkconfig.defaults, because that
+// file is ignored once a project has its sdkconfig.
+static void use_full_speed(void)
+{
+    rtc_cpu_freq_config_t cpu;
+
+    rtc_clk_cpu_freq_get_config(&cpu);
+
+#if !CONFIG_FREERTOS_SYSTICK_USES_CCOUNT
+    if (cpu.freq_mhz < 240 && rtc_clk_cpu_freq_mhz_to_config(240, &cpu)) {
+        rtc_clk_cpu_freq_set_config_fast(&cpu);
+        rtc_clk_cpu_freq_get_config(&cpu);
+    }
+#endif
+
+    ESP_LOGI(TAG, "Processor speed: %" PRIu32 " MHz", cpu.freq_mhz);
+}
+
+
 void app_main(void)
 {
 #if CONFIG_USB_DEVICE_UAC_AS_PART
@@ -896,6 +918,8 @@ void app_main(void)
     ESP_LOGI(TAG, "======================================");
     ESP_LOGI(TAG, "ESP32-S3 / MAX98390 USB AUDIO");
     ESP_LOGI(TAG, "======================================");
+
+    use_full_speed();
 
     // Amplifier: reset, I2C, full configuration. Stays off for now.
     const max98390_config_t amp_cfg = {

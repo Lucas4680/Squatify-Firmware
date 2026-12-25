@@ -11,6 +11,9 @@ small:
   milliseconds and only reaches further back to tell low notes apart.
 * A hit is reported as soon as the level jumps. Waiting to see whether the
   jump was the highest point would cost another 20 to 50 ms.
+
+The sound arrives in portions, but the pictures have to move evenly. So they
+have a clock of their own, which slowly follows that of the sound.
 """
 
 import logging
@@ -22,14 +25,17 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .motion import Follower, smooth
+
 log = logging.getLogger("audio")
 
 BANDS = 64          # what the visualizer reads
-BARS = 107          # the fine spectrum along the bottom of the screen
+BARS = 80           # the fine spectrum along the bottom of the screen
 RING_SECONDS = 3.0
 HOP = 0.005         # beat detection looks every 5 ms
 
 NEVER = 99.0
+SILENCE = 0.0004    # level below which nothing is playing, about -68 dB
 
 
 @dataclass
@@ -215,19 +221,28 @@ def lopsided_window(size, tail):
     return (w * 2.0 / w.sum()).astype(np.float32)
 
 
+# Low notes need a long look, high ones do not, so three window lengths share
+# the work: length, falling part, and the frequencies it is used for.
+WINDOWS = tuple((size, lopsided_window(size, tail), low, high) for size, tail, low, high in
+                ((4096, 560, 0.0, 260.0), (2048, 400, 260.0, 1400.0), (1024, 260, 1400.0, 1e9)))
+
+
+def powers(sound):
+    """What BandReader needs. sound: at least 4096 samples, newest last."""
+    out = []
+    for size, window, _, _ in WINDOWS:
+        x = np.fft.rfft(sound[-size:] * window)
+        out.append((x.real * x.real + x.imag * x.imag).astype(np.float32))
+    return out
+
+
 class BandReader:
-    """Turns sound into levels of bands that are evenly spaced to the ear.
-
-    Low notes need a long look, high ones do not, so three window lengths
-    share the work.
-    """
-
-    PARTS = ((4096, 560, 0.0, 260.0), (2048, 400, 260.0, 1400.0), (1024, 260, 1400.0, 1e9))
+    """Turns sound into levels of bands that are evenly spaced to the ear."""
 
     def __init__(self, rate, edges):
         centres = np.sqrt(edges[:-1] * edges[1:])
         self.parts = []
-        for size, tail, low, high in self.PARTS:
+        for part, (size, _, low, high) in enumerate(WINDOWS):
             chosen = np.flatnonzero((centres >= low) & (centres < high))
             if len(chosen) == 0:
                 continue
@@ -244,17 +259,16 @@ class BandReader:
                     i, j = int(math.ceil(a - 0.5)), int(math.floor(b + 0.5))
                     j = min(max(j, i + 1), size // 2 + 1)
                     matrix[row, i:j] = 1.0 / (j - i)
-            self.parts.append((size, lopsided_window(size, tail), chosen, matrix))
+            self.parts.append((part, chosen, matrix))
         self.count = len(centres)
         # Music has less and less power towards the treble: even that out.
         self.tilt = ((centres / 1000.0) ** 0.45).astype(np.float32)
 
-    def read(self, sound):
-        """sound: at least 4096 samples, newest last."""
+    def read(self, power):
+        """power: the result of powers()."""
         out = np.zeros(self.count, np.float32)
-        for size, window, chosen, matrix in self.parts:
-            power = np.abs(np.fft.rfft(sound[-size:] * window)) ** 2
-            out[chosen] = np.sqrt(matrix @ power.astype(np.float32))
+        for part, chosen, matrix in self.parts:
+            out[chosen] = np.sqrt(matrix @ power[part])
         return out * self.tilt
 
 
@@ -265,7 +279,9 @@ class Detector:
         self.floor = floor          # smallest rise that counts
         self.factor = factor        # how far a rise must stand out
         self.gap = gap              # shortest time between two hits
-        self.rises = deque([0.0] * 300, maxlen=300)     # 1.5 s
+        self.rises = [0.0] * 300    # the last 1.5 s, and their sums
+        self.at = 0
+        self.sum = self.squares = 0.0
         self.strongest = 0.0
         self.last = -NEVER
         self.hit = None
@@ -273,12 +289,21 @@ class Detector:
         self.armed = True
 
     def threshold(self):
-        recent = np.fromiter(self.rises, np.float32)
-        return self.floor + self.factor * float(recent.mean()) + 0.7 * float(recent.std())
+        mean = self.sum / len(self.rises)
+        spread = math.sqrt(max(0.0, self.squares / len(self.rises) - mean * mean))
+        return self.floor + self.factor * mean + 0.7 * spread
+
+    def _remember(self, rise):
+        old, self.rises[self.at] = self.rises[self.at], rise
+        self.sum += rise - old
+        self.squares += rise * rise - old * old
+        self.at = (self.at + 1) % len(self.rises)
+        if self.at == 0:                # so that rounding errors do not add up
+            self.sum, self.squares = sum(self.rises), sum(r * r for r in self.rises)
 
     def step(self, rise, now, allowed=True):
         limit = self.threshold()
-        self.rises.append(rise)
+        self._remember(rise)
         self.strongest = max(self.strongest * 0.9993, rise)     # halves in 5 s
 
         if self.hit is not None and now - self.hit.t < 0.03:
@@ -315,12 +340,14 @@ class Analyser:
         self.rate = rate
         self.hop = int(rate * HOP)
         self.done = 0               # sample number analysed so far
-        self.time = 0.0             # seconds of sound analysed
+        self.time = 0.0             # the same in seconds
+        self.ahead = None           # of the clock of the pictures
 
         self.bands = BandReader(rate, np.geomspace(34, 14000, BANDS + 1))
         self.fine = BandReader(rate, np.geomspace(38, 15000, BARS + 1))
         self.band_ref = 1e-3
         self.bar_ref = 1e-3
+        self.audible = Follower(0.0, 0.06, 0.25)
         self.band_mean = np.zeros(BANDS, np.float32)
 
         self.window = lopsided_window(self.SHAPE_SIZE, 240)
@@ -381,7 +408,6 @@ class Analyser:
 
     def _step(self, sound):
         dt = HOP
-        self.time += dt
         now = self.time
 
         spectrum = np.abs(np.fft.rfft(sound * self.window))
@@ -402,7 +428,7 @@ class Analyser:
         treble = crisp + 0.7 * air
         self.treble_slow += (treble - self.treble_slow) * 0.004
         self.treble_peak = max(self.treble_peak * 0.9998, self.treble_slow, 2e-4)
-        self.quiet_for = 0.0 if rms > 0.00015 else self.quiet_for + dt
+        self.quiet_for = 0.0 if rms > SILENCE else self.quiet_for + dt
 
         # Rises, measured like the ear does: relative to what was there.
         # The level is compared with 10 to 20 ms ago, whichever was louder.
@@ -508,39 +534,59 @@ class Analyser:
 
     # -- once per picture
 
-    def update(self, ring, delay=0.0):
-        """Analyse everything that arrived since the last picture."""
+    def update(self, ring, at, dt, delay=0.0):
+        """Analyse everything that arrived since the last picture. at: the
+        time the picture stands for, dt: since the one before."""
         ring.fill_gap()
         end = ring.total - int(delay * self.rate)
         if end - self.done > self.rate:         # the app was held up
             self.done = end - int(0.1 * self.rate)
         while self.done + self.hop <= end:
             self.done += self.hop
+            self.time = self.done / self.rate
             self._step(ring.read(self.done, self.SHAPE_SIZE))
-        return self._describe(ring.read(end, 4096))
 
-    def _describe(self, sound):
-        now = self.time
+        ahead = end / self.rate - at
+        if self.ahead is None or abs(ahead - self.ahead) > 0.08:
+            self.ahead = ahead
+        self.ahead += (ahead - self.ahead) * min(1.0, dt)
+        return self._describe(ring.read(end, 4096), at + self.ahead, dt)
+
+    @staticmethod
+    def _fading(hits, now, fall):
+        """The strength of the last hits. They take a moment to get there, so
+        that a hit is a quick movement and not a jump."""
+        level = 0.0
+        for h in hits:
+            age = max(0.0, now - h.t)
+            level = max(level, h.v * (1 - math.exp(-age / 0.008)) * math.exp(-fall * age))
+        return level
+
+    def _describe(self, sound, now, dt):
         m = Music(T=now)
         m.silent = self.quiet_for > 0.25
 
         # Levels are shown relative to the loudest bands of the last seconds,
         # so quiet songs and a low volume in the player look just as lively.
-        level = self.bands.read(sound)
-        self.band_ref = max(self.band_ref * 0.9965, float(np.sort(level)[-4:].mean()), 3e-4)
+        # But next to nothing has to look like nothing.
+        power = powers(sound)
+        slower = 0.81 ** dt
+        audible = self.audible.to(smooth(-68, -56, 20 * math.log10(max(self.fast, 1e-6))), dt)
+        level = self.bands.read(power)
+        self.band_ref = max(self.band_ref * slower, float(np.sort(level)[-4:].mean()), 3e-4)
         x = level / self.band_ref
         # What a band does all the time is less interesting than its changes.
-        self.band_mean += (x - self.band_mean) * 0.02
+        self.band_mean += (x - self.band_mean) * min(1.0, 1.2 * dt)
         v = 0.85 * x + 0.75 * np.maximum(0.0, x - 1.15 * self.band_mean)
-        m.spec = np.minimum(1.25, 1.12 * v ** 0.72).astype(np.float32)
+        m.spec = (np.minimum(1.25, 1.12 * v ** 0.72) * audible).astype(np.float32)
 
-        fine = self.fine.read(sound)
-        self.bar_ref = max(self.bar_ref * 0.9965, float(np.sort(fine)[-5:].mean()), 3e-4)
-        m.bars = np.minimum(1.0, (fine / self.bar_ref) ** 0.95).astype(np.float32)
+        fine = self.fine.read(power)
+        self.bar_ref = max(self.bar_ref * slower, float(np.sort(fine)[-4:].mean()), 3e-4)
+        m.bars = (np.minimum(1.0, (fine / self.bar_ref) ** 0.95) * audible).astype(np.float32)
 
         # A gentle song stays gentle however loud it is; drums and bass drive.
         loudness = min(1.0, self.slow / self.slow_peak)
-        m.dropT = min(NEVER, now - self.drop_at)
+        m.dropT = min(NEVER, max(0.0, now - self.drop_at))
         m.energy = loudness * (0.40 + 0.62 * self.drive)
         m.energy = max(m.energy, 0.95 * self.build)
         if m.dropT < 16:
@@ -548,24 +594,21 @@ class Analyser:
         m.energy = 0.03 if m.silent else float(min(1.2, m.energy))
 
         for hits, name in ((self.kicks, "kicks"), (self.snares, "snares")):
-            setattr(m, name, [Hit(h.v, h.t, h.id, now - h.t) for h in hits if now - h.t < 3.0])
-        if m.kicks:
-            m.K = m.kicks[0].v * math.exp(-7.5 * m.kicks[0].dt)
-        if m.snares:
-            m.S = m.snares[0].v * math.exp(-11 * m.snares[0].dt)
-        if self.hats:
-            m.Ht = self.hats[0].v * math.exp(-26 * (now - self.hats[0].t))
+            setattr(m, name, [Hit(h.v, h.t, h.id, max(0.0, now - h.t)) for h in hits if now - h.t < 3.0])
+        m.K = self._fading(self.kicks, now, 7.5)
+        m.S = self._fading(self.snares, now, 11)
+        m.Ht = self._fading(self.hats, now, 26)
 
         m.wob = min(1.0, self.low_fast / (0.8 * self.low_peak)) * (1 - 0.62 * m.K)
         m.impact = self.drop_power * math.exp(-3.2 * m.dropT)
         m.drop_power = self.drop_power
         m.build = self.build if self.build > 0.05 and m.dropT > 1 else 0.0
         if self.hush_from is not None and self.quiet_for < 1.5:
-            m.hush = now - self.hush_from
+            m.hush = max(0.0, now - self.hush_from)
         m.loud = m.energy > 0.58 and self.drive > 0.35 and m.hush < 0 and m.build < 0.3
         m.kaleido = self.drops > 0 and self.drops % 2 == 0 and m.dropT < 16 and self.no_bass < 1.0
         m.bar = self.bar
-        m.accent = m.K > 0.9 and self.bar_kicks % 16 == 1
+        m.accent = self.bar_kicks % 16 == 1
         return m
 
 
@@ -593,9 +636,9 @@ class Listener:
         """Seconds since the last sound."""
         return self._analyser.quiet_for if self._analyser is not None else NEVER
 
-    def update(self):
+    def update(self, at, dt):
         ring = self.recorder.ring
         if ring is not self._ring:
             self._ring = ring
             self._analyser = Analyser(ring.rate)
-        return self._analyser.update(ring, self.delay)
+        return self._analyser.update(ring, at, dt, self.delay)

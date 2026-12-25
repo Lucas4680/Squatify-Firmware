@@ -6,9 +6,11 @@ import logging
 import sys
 from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from . import __version__
 from . import config as cfg
+from .punctual import stay_punctual
 
 log = logging.getLogger("squatify")
 
@@ -35,38 +37,18 @@ def only_one():
     return ctypes.get_last_error() != 183   # ERROR_ALREADY_EXISTS
 
 
-def stay_punctual():
-    """Windows slows programs without a visible window down and wakes them up
-    late, to save power. That would make the picture lag."""
-    ctypes.WinDLL("winmm").timeBeginPeriod(1)
-
-    class PowerThrottling(ctypes.Structure):
-        _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
-                    ("StateMask", wintypes.ULONG)]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.SetProcessInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
-    kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    me = kernel.GetCurrentProcess()
-    # 1: no slowing down, 4: keep the timer precise.
-    state = PowerThrottling(1, 1 | 4, 0)
-    if not kernel.SetProcessInformation(me, 4, ctypes.byref(state), ctypes.sizeof(state)):
-        log.debug("Power throttling could not be switched off")
-    kernel.SetPriorityClass(me, 0x8000)     # above normal
-
-
 def main():
     parser = argparse.ArgumentParser(prog="squatify", description=__doc__)
     parser.add_argument("--preview", action="store_true",
                         help="show the screen in a window, with keys as buttons; works without the speaker")
-    parser.add_argument("--standby", metavar="FILE", help="save the speaker's standby picture and quit")
+    parser.add_argument("--standby", metavar="FILE",
+                        help="save the speaker's standby picture (main/assets/standby.pic) and quit")
     options = parser.parse_args()
 
     set_up_logging()
     if options.standby:
         from .app import standby_picture
-        standby_picture().save(options.standby, "JPEG", quality=88, subsampling=2)
+        Path(options.standby).write_bytes(standby_picture())
         return 0
     if not only_one():
         log.warning("Squatify is already running")
