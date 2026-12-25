@@ -164,7 +164,17 @@ def idle():
 
 
 def blend(a, b, t):
-    """From one song's colours to the next."""
+    """From one song's colours to the next, t from 0 to 1. The new colours
+    spread outwards from the ring, layer by layer."""
     if t >= 1:
         return b
-    return Look(*(getattr(a, k) + (getattr(b, k) - getattr(a, k)) * t for k in Look.__dataclass_fields__))
+
+    def soft(x):
+        x = np.clip(x, 0, 1)
+        return x * x * (3 - 2 * x)
+
+    whole = {k: getattr(a, k) + (getattr(b, k) - getattr(a, k)) * soft(t) for k in Look.__dataclass_fields__}
+    each = soft((t - np.arange(6) * 0.11) / 0.45)[:, None]
+    whole["layers"] = a.layers + (b.layers - a.layers) * each
+    whole["hot"] = a.hot + (b.hot - a.hot) * soft(t / 0.35)
+    return Look(**whole)

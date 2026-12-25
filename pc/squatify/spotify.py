@@ -72,7 +72,6 @@ class Item:
     subtitle: str
     kind: str                   # playlist or artist
     art_url: str
-    shown_for: float = 0.0      # seconds it has been selected
 
 
 @dataclass(frozen=True)
@@ -469,12 +468,7 @@ class Spotify:
             page = api.current_user_followed_artists(limit=50, after=after)["artists"]
 
         self._learn_recent(api.current_user_recently_played(limit=50))
-        library = weave(playlists, artists, self._recent)
-        old = {i.uri: i for i in self.library}
-        for item in library:
-            if item.uri in old:
-                item.shown_for = old[item.uri].shown_for
-        self.library = library
+        self.library = weave(playlists, artists, self._recent)
         self.library_loaded = True
         self._library_at = time.perf_counter()
         self.changed.set()

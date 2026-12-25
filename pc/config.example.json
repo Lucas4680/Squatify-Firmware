@@ -5,9 +5,10 @@
   "sound_device": "",
   "serial_port": "",
 
-  "screen_flip": false,
-  "screen_invert": true,
-  "screen_swap_red_blue": false,
+  "turn_screen": false,
+  "invert_colours": false,
+  "swap_red_blue": false,
+  "fast_screen": false,
 
   "show_other_players": true,
   "volume_step": 2,

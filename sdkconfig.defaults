@@ -15,3 +15,7 @@ CONFIG_USB_DEVICE_UAC_AS_PART=y
 
 # The firmware reads the USB stream as 16-bit stereo.
 CONFIG_UAC_SPEAKER_CHANNEL_NUM=2
+
+# The screen shows 50 pictures per second next to the audio. The firmware also
+# switches to this speed by itself when it starts.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

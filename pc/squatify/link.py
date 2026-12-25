@@ -1,10 +1,10 @@
 """The USB serial connection to the speaker. See main/pc_link.h for the
 messages.
 
-Pictures are not sent on a fixed beat. The speaker reports when a picture has
-arrived and when it is on the screen, and from that the app works out the
-latest moment to start on the next one. That way no picture waits in line
-anywhere, and each shows the newest sound there is.
+Pictures are made on a steady beat, one for each time the panel in the speaker
+refreshes itself. The speaker says how well each of them was timed, and the
+beat moves until they arrive just before they are needed. That way every
+picture is shown for the same time, and shows the newest sound there is.
 """
 
 import logging
@@ -18,12 +18,15 @@ import serial
 from serial.tools import list_ports
 
 from .config import DATA_DIR
+from .punctual import first_in_line
 
 log = logging.getLogger("link")
 
 VID, PID = 0x303A, 0x4011
 
-PICTURE, BACKLIGHT, LIGHT, KEEP_ALIVE, SCREEN_SETUP, HELLO = 1, 2, 3, 4, 5, 6
+PICTURE, BACKLIGHT, LIGHT, KEEP_ALIVE, SCREEN_SETUP, HELLO, HEADERS = 1, 2, 3, 4, 5, 6, 7
+
+IN_FLIGHT = 3               # pictures on their way at the same time
 
 
 def message(kind, payload=b"", sequence=0):
@@ -46,29 +49,68 @@ class Average:
         self.value += (x - self.value) * self.rate
 
 
+class Beat:
+    """When to start on each picture. All times are those of
+    time.perf_counter()."""
+
+    def __init__(self, period=1 / 60):
+        self.lock = threading.Lock()
+        self.period = period
+        self.next = time.perf_counter()
+
+    def restart(self, period):
+        with self.lock:
+            self.period = period
+            self.next = time.perf_counter()
+
+    def feedback(self, spare, period):
+        """A picture is on the screen, and could have come this much later."""
+        with self.lock:
+            self.period += (period - self.period) * 0.2
+            self.next += max(-0.0015, min(0.0015, 0.12 * spare))
+
+    def take(self):
+        """Go on to the next picture. Returns the time this one stands for.
+        They are all the same distance apart, even when making one took too
+        long, so that movements are even."""
+        with self.lock:
+            now = time.perf_counter()
+            late = now - self.next
+            if late > 1.0:                      # after a pause
+                self.next = now
+            elif late > self.period:
+                self.next += self.period * int(late / self.period)
+            this = self.next
+            self.next += self.period
+            return this
+
+
 class Link:
-    def __init__(self, port="", setup=0):
+    def __init__(self, port="", turned=False, inverted=False, swapped=False, fast=False):
         self._wanted = port
-        self._setup = setup
+        self._setup = (turned, inverted, swapped, fast)
         self.events = queue.SimpleQueue()   # ("button", name, pressed), ("knob", clicks)
         self.wake = threading.Event()       # set whenever something arrives
 
         self.connected = False
-        self.max_jpeg = 0
+        self.max_picture = 0
+        self.two_parts = True               # what kind of pictures it wants
+        self.half_turn = turned
 
-        # Timing of the pictures, all in seconds.
+        self.beat = Beat()
         self.lock = threading.Lock()
         self._sent = {}                     # sequence: [start, bytes, arrived]
         self._sequence = 0
-        self._draw_done_at = 0.0            # when the screen will be free
-        self.transfer = Average(0.016)
-        self.drawing = Average(0.033)
+        self.transfer = Average(0.014)
+        self.drawing = Average(0.017)
         self.rate = Average(900_000.0)      # bytes per second
-        self.latency = Average(0.050)       # start of a transfer to shown
+        self.latency = Average(0.045)       # start of a transfer to shown
         self.shown = 0
         self.failed = 0
+        self.lost_headers = False
+        self._pressed = set()               # buttons that have worked
 
-        self._out = queue.Queue(maxsize=4)
+        self._out = queue.Queue(maxsize=8)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="link", daemon=True)
 
@@ -90,29 +132,36 @@ class Link:
 
     # ------------------------------------------------------------- pictures
 
-    def time_for_next(self, prepare):
-        """When to start on the next picture, given how long making it takes.
-        None: not now, wait for news from the speaker."""
+    def may_send(self):
+        """False while enough pictures are on their way."""
         with self.lock:
             now = time.perf_counter()
             for sequence, entry in list(self._sent.items()):
                 if now - entry[0] > 0.6:        # lost, for whatever reason
                     del self._sent[sequence]
-            if len(self._sent) >= 2:
-                return None
-            free = self._draw_done_at
-            for start, _, arrived in self._sent.values():
-                if not arrived:
-                    free = max(free, start + self.transfer.value) + self.drawing.value
-            return free - self.transfer.value - prepare - 0.002
+            return len(self._sent) < IN_FLIGHT
 
-    def send_picture(self, jpeg, extra=b""):
+    def sizes(self):
+        """How large a picture should be at most, in bytes, and how large it
+        can be."""
+        if not self.connected or not self.max_picture:
+            return 14000, 24000
+        room = self.rate.value * self.beat.period
+        limit = self.max_picture - 64
+        return min(0.80 * room, limit), min(1.10 * room, limit) if self.two_parts else limit
+
+    def send_picture(self, headers, picture, extra=b""):
         with self.lock:
             self._sequence = (self._sequence + 1) & 0xFFFF
             sequence = self._sequence
-            data = pad(extra + message(PICTURE, jpeg, sequence))
-            self._sent[sequence] = [time.perf_counter(), len(data), False]
-        self._send(data)
+            data = extra
+            if headers:
+                data += message(HEADERS, headers)
+            data = pad(data + message(PICTURE, picture, sequence))
+            self._sent[sequence] = [time.perf_counter(), len(data), 0.0]
+        if not self._send(data):
+            with self.lock:
+                self._sent.pop(sequence, None)
 
     def send(self, kind, payload=b""):
         if self.connected:
@@ -121,8 +170,9 @@ class Link:
     def _send(self, data):
         try:
             self._out.put_nowait(data)
+            return True
         except queue.Full:
-            pass
+            return False
 
     # ------------------------------------------------------------ connection
 
@@ -135,6 +185,7 @@ class Link:
         return None
 
     def _run(self):
+        first_in_line()
         told = None
         while not self._stop.is_set():
             name = self._find()
@@ -163,7 +214,6 @@ class Link:
                 self._out.get_nowait()
             with self.lock:
                 self._sent.clear()
-                self._draw_done_at = 0.0
             writer.start()
             try:
                 self._read(port, broken)
@@ -182,6 +232,7 @@ class Link:
             self._stop.wait(0.5)
 
     def _write(self, port, broken):
+        first_in_line()
         while not broken.is_set():
             try:
                 data = self._out.get(timeout=0.2)
@@ -230,36 +281,70 @@ class Link:
             with self.lock:
                 entry = self._sent.get(int(words[1]))
                 if entry:
-                    entry[2] = True
-                    self.transfer.add(min(0.1, now - entry[0]))
+                    entry[2] = now
+                    # The first of several waits for the others before it.
+                    taken = now - entry[0]
+                    self.transfer.add(min(0.1, taken))
                     if entry[1] > 4000:
-                        self.rate.add(entry[1] / max(0.001, now - entry[0]))
-                    self._draw_done_at = max(now, self._draw_done_at) + self.drawing.value
+                        self.rate.add(entry[1] / max(0.001, taken))
         elif kind == "D":
-            sequence, _, total, ok = (int(w) for w in words[1:5])
-            with self.lock:
-                entry = self._sent.pop(sequence, None)
-                self.drawing.add(min(0.2, total / 1e6))
-                waiting = sum(e[2] for e in self._sent.values())
-                self._draw_done_at = now + waiting * self.drawing.value
-                if entry:
-                    self.latency.add(min(0.5, now - entry[0]))
-            self.shown += ok
-            self.failed += 1 - ok
+            self._shown(now, [int(w) for w in words[1:]])
         elif kind == "B":
-            self.events.put(("button", words[1], words[2] == "1"))
+            name, pressed = words[1], words[2] == "1"
+            if pressed and name not in self._pressed:
+                self._pressed.add(name)
+                wired = {"GND": " (wired to GND)", "3V3": " (wired to 3.3 V)"}
+                log.info("Button %s works%s", name, wired.get("".join(words[3:4]), ""))
+            self.events.put(("button", name, pressed))
         elif kind == "K":
             self.events.put(("knob", int(words[1])))
         elif kind == "N":
             if not self.connected:      # once for each connection
                 log.info("From the speaker: %s", " ".join(words[1:]))
         elif kind == "H":
-            self.max_jpeg = int(words[4])
-            if not self.connected:
-                log.info("Screen ready: %sx%s, pictures up to %s bytes", words[2], words[3], words[4])
-            if self.max_jpeg == 0:
-                log.warning("The speaker says its screen is not working")
-            self._send(pad(message(SCREEN_SETUP, bytes([self._setup]))))
-            self.connected = True
-            self.events.put(("connected",))
+            self._hello([int(w) for w in words[1:]])
         self.wake.set()
+
+    def _shown(self, now, numbers):
+        sequence, _, total, ok = numbers[:4]
+        with self.lock:
+            entry = self._sent.pop(sequence, None)
+            if ok:
+                self.drawing.add(min(0.2, total / 1e6))
+            if entry:
+                self.latency.add(min(0.5, now - entry[0]))
+        self.shown += ok
+        self.failed += 1 - ok
+        if not ok:
+            self.lost_headers = True
+        elif len(numbers) >= 6:
+            self.beat.feedback(numbers[4] / 1e6, numbers[5] / 1e6)
+        elif entry and entry[2]:
+            # Older firmware. How long did the picture wait for the screen?
+            waited = now - total / 1e6 - entry[2]
+            self.beat.feedback(waited - 0.004, self.drawing.value + 0.0005)
+
+    def _hello(self, numbers):
+        protocol, width, height, self.max_picture = numbers[:4]
+        turned, inverted, swapped, fast = self._setup
+        self.two_parts = protocol >= 2
+        if self.two_parts:
+            period, self.half_turn = numbers[4] / 1e6, turned != bool(numbers[5])
+        else:
+            # Older firmware: it has other ideas of what is normal, and turns
+            # the picture itself.
+            period, turned, self.half_turn = 0.039, not turned, False
+        if not self.connected:
+            log.info("Screen ready: %sx%s, %.0f pictures/s, up to %s bytes each", width, height,
+                     1 / period, self.max_picture)
+            if not self.two_parts:
+                log.info("The speaker has older firmware. Everything works, but flash the new one "
+                         "for smooth pictures")
+            self.beat.restart(period)
+        if self.max_picture == 0:
+            log.warning("The speaker says its screen is not working")
+        self.lost_headers = True
+        setup = turned | inverted << 1 | swapped << 2 | (fast and self.two_parts) << 3
+        self._send(pad(message(SCREEN_SETUP, bytes([setup]))))
+        self.connected = True
+        self.events.put(("connected",))

@@ -6,24 +6,20 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
-#include "driver/gpio.h"
 #include "driver/ledc.h"
-#include "driver/spi_master.h"
 
 #include "esp_check.h"
 #include "esp_heap_caps.h"
-#include "esp_lcd_io_spi.h"
-#include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_ops.h"
-#include "esp_lcd_panel_st7789.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
 
+#include "panel.h"
 #include "pc_link.h"
 #include "screen_check.h"
 #include "ui_config.h"
@@ -31,42 +27,54 @@
 
 static const char *TAG = "DISPLAY";
 
-// The JPEG unpacker delivers 16 lines at a time for the 4:2:0 pictures the
-// PC sends, and 8 lines for other kinds.
-#define STRIP_LINES             16
-#define STRIP_BYTES             (LCD_WIDTH * STRIP_LINES * 2)
-
 #define DISPLAY_TASK_STACK      6144
 
 // Below everything that handles audio and USB: a late picture is harmless.
 #define DISPLAY_TASK_PRIORITY   3
 
+// Memory to leave for the rest of the firmware. Unpacking takes about 10 KB
+// for each of the two parts, only while a picture is being shown.
+#define MEMORY_TO_LEAVE         (64 * 1024)
+#define SMALLEST_PICTURE        (10 * 1024)
+
 #define BACKLIGHT_BITS          LEDC_TIMER_10_BIT
 #define BACKLIGHT_MAX_DUTY      1023
 
-// Shown while the PC app is not running. See main/CMakeLists.txt.
-extern const uint8_t standby_start[] asm("_binary_standby_jpg_start");
-extern const uint8_t standby_end[] asm("_binary_standby_jpg_end");
+// Shown while the PC app is not running, see main/CMakeLists.txt: the length
+// of the left JPEG file in two bytes, low byte first, then the two files.
+extern const uint8_t standby_start[] asm("_binary_standby_pic_start");
+extern const uint8_t standby_end[] asm("_binary_standby_pic_end");
 
+// One of the two parts of a picture while it is being unpacked.
+typedef struct {
+    int x;
+    int width;
+    const uint8_t *data;
+    size_t bytes;
+    uint8_t *rgb;               // one strip, before its colours are reduced
+    jpeg_dec_handle_t decoder;
+    jpeg_dec_io_t io;
+} part_t;
 
-static esp_lcd_panel_io_handle_t s_io = NULL;
-static esp_lcd_panel_handle_t s_panel = NULL;
+static part_t s_left = { .x = 0, .width = PICTURE_LEFT_WIDTH };
+static part_t s_right = { .x = PICTURE_LEFT_WIDTH, .width = PICTURE_RIGHT_WIDTH };
 
-static uint8_t *s_strips[2] = { NULL, NULL };
+// The right part is unpacked by a task of its own on the other core.
+static TaskHandle_t s_right_task = NULL;
+static SemaphoreHandle_t s_right_may = NULL;        // memory for one more strip is free
+static SemaphoreHandle_t s_right_done = NULL;       // one more strip is finished
+static volatile bool s_give_up = false;
 
 static picture_t s_pictures[JPEG_BUFFERS];
-static size_t s_jpeg_bytes = 0;
+static size_t s_picture_bytes = 0;
 
 static QueueHandle_t s_empty = NULL;
 static QueueHandle_t s_ready = NULL;
 
 static volatile uint8_t s_backlight = LCD_DEFAULT_BACKLIGHT;
+static bool s_backlight_ready = false;
 
-// Bit 0 flip, bit 1 invert, bit 2 swap red and blue. Applied by the display
-// task, the only one that talks to the panel.
-static volatile uint8_t s_orientation = LCD_DEFAULT_FLIP |
-                                        (LCD_DEFAULT_INVERT << 1) |
-                                        (LCD_DEFAULT_BGR << 2);
+static volatile uint8_t s_options = 0;
 
 
 // ============================================================
@@ -95,7 +103,11 @@ static esp_err_t backlight_init(void)
         .hpoint = 0,
     };
 
-    return ledc_channel_config(&channel_cfg);
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel_cfg), TAG, "backlight pin");
+
+    s_backlight_ready = true;
+
+    return ESP_OK;
 }
 
 
@@ -103,7 +115,7 @@ static void backlight_apply(uint8_t level)
 {
     static int applied = -1;
 
-    if (level == applied) {
+    if (level == applied || !s_backlight_ready) {
         return;
     }
 
@@ -122,73 +134,181 @@ static void backlight_apply(uint8_t level)
 
 
 // ============================================================
-// PANEL
+// COLOURS
 // ============================================================
+//
+// The panel gets 5 bits for red, 6 for green and 5 for blue. Simply cutting
+// off the rest would turn a soft glow into visible steps. Instead, each pixel
+// is rounded up or down depending on its place in a pattern of 4x4 pixels,
+// so that the average of the area is right. The pattern never moves, so it
+// does not flicker.
 
-static esp_err_t panel_init(void)
+static const uint8_t PATTERN[4][4] = {
+    { 0, 8, 2, 10 },
+    { 12, 4, 14, 6 },
+    { 3, 11, 1, 9 },
+    { 15, 7, 13, 5 },
+};
+
+// The finished bits for each of the 256 levels of a colour, with the high
+// byte first. Red and blue have 8 steps between two levels, green has 4.
+static uint16_t (*s_red)[256] = NULL;
+static uint16_t (*s_green)[256] = NULL;
+static uint16_t (*s_blue)[256] = NULL;
+
+
+static uint16_t high_byte_first(int value)
 {
-    const spi_bus_config_t bus_cfg = {
-        .mosi_io_num = LCD_SDA_GPIO,
-        .miso_io_num = -1,
-        .sclk_io_num = LCD_SCL_GPIO,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = STRIP_BYTES,
-    };
+    return (uint16_t)((value << 8) | (value >> 8));
+}
 
-    ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO), TAG, "SPI bus");
 
-    const esp_lcd_panel_io_spi_config_t io_cfg = {
-        .cs_gpio_num = LCD_CS_GPIO,
-        .dc_gpio_num = LCD_DC_GPIO,
-        .spi_mode = 0,
-        .pclk_hz = LCD_SPI_HZ,
-        .trans_queue_depth = 4,
-        .lcd_cmd_bits = 8,
-        .lcd_param_bits = 8,
-    };
+static esp_err_t colours_init(void)
+{
+    uint16_t (*tables)[256] = heap_caps_malloc((8 + 4 + 8) * sizeof(*tables),
+                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_cfg, &s_io), TAG, "SPI device");
+    ESP_RETURN_ON_FALSE(tables != NULL, ESP_ERR_NO_MEM, TAG, "colour tables");
+
+    s_red = tables;
+    s_green = tables + 8;
+    s_blue = tables + 12;
+
+    for (int level = 0; level < 256; level++) {
+
+        // level - level / 32 goes up to 248, so nothing runs over at the top.
+        for (int step = 0; step < 8; step++) {
+            const int value = (level - (level >> 5) + step) >> 3;
+
+            s_red[step][level] = high_byte_first(value << 11);
+            s_blue[step][level] = high_byte_first(value);
+        }
+
+        for (int step = 0; step < 4; step++) {
+            const int value = (level - (level >> 6) + step) >> 2;
+
+            s_green[step][level] = high_byte_first(value << 5);
+        }
+    }
 
     return ESP_OK;
 }
 
 
-// Create the panel with the current orientation. Also used to change it: the
-// red/blue order is fixed when the panel object is created.
-static esp_err_t panel_configure(uint8_t orientation)
+static void reduce_colours(const part_t *part, uint16_t *strip)
 {
-    const bool flip = (orientation & 1) != 0;
-    const bool invert = (orientation & 2) != 0;
-    const bool swap_red_blue = (orientation & 4) != 0;
+    const uint8_t *rgb = part->rgb;
 
-    if (s_panel != NULL) {
-        esp_lcd_panel_del(s_panel);
-        s_panel = NULL;
+    for (int y = 0; y < PANEL_STRIP_LINES; y++) {
+
+        uint16_t *out = strip + y * PANEL_WIDTH + part->x;
+        const uint8_t *steps = PATTERN[y & 3];
+
+        const uint16_t *red[4];
+        const uint16_t *green[4];
+        const uint16_t *blue[4];
+
+        // Green is rounded up where the others are rounded down. That way
+        // the brightness changes less from pixel to pixel.
+        for (int i = 0; i < 4; i++) {
+            red[i] = s_red[steps[i] >> 1];
+            green[i] = s_green[(15 - steps[i]) >> 2];
+            blue[i] = s_blue[steps[i] >> 1];
+        }
+
+        for (int x = 0; x < part->width; x += 4) {
+
+            out[0] = red[0][rgb[0]] | green[0][rgb[1]] | blue[0][rgb[2]];
+            out[1] = red[1][rgb[3]] | green[1][rgb[4]] | blue[1][rgb[5]];
+            out[2] = red[2][rgb[6]] | green[2][rgb[7]] | blue[2][rgb[8]];
+            out[3] = red[3][rgb[9]] | green[3][rgb[10]] | blue[3][rgb[11]];
+
+            out += 4;
+            rgb += 12;
+        }
     }
+}
 
-    const esp_lcd_panel_dev_config_t panel_cfg = {
-        .reset_gpio_num = LCD_RES_GPIO,
-        .rgb_ele_order = swap_red_blue ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB,
-        .data_endian = LCD_RGB_DATA_ENDIAN_BIG,
-        .bits_per_pixel = 16,
+
+// ============================================================
+// UNPACKING
+// ============================================================
+
+static void part_close(part_t *part)
+{
+    if (part->decoder != NULL) {
+        jpeg_dec_close(part->decoder);
+        part->decoder = NULL;
+    }
+}
+
+
+// A new decoder is used for each picture: it only takes a moment, and a
+// damaged picture cannot affect the next one.
+static bool part_open(part_t *part)
+{
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    jpeg_dec_header_info_t info = { 0 };
+
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB888;
+    cfg.block_enable = true;
+
+    part->io = (jpeg_dec_io_t) {
+        .inbuf = (uint8_t *)part->data,
+        .inbuf_len = (int)part->bytes,
+        .outbuf = part->rgb,
     };
 
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st7789(s_io, &panel_cfg, &s_panel), TAG, "panel");
+    int strip_bytes = 0;
 
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(s_panel), TAG, "panel reset");
+    return jpeg_dec_open(&cfg, &part->decoder) == JPEG_ERR_OK &&
+           jpeg_dec_parse_header(part->decoder, &part->io, &info) == JPEG_ERR_OK &&
+           info.width == part->width && info.height == PANEL_HEIGHT &&
+           jpeg_dec_get_outbuf_len(part->decoder, &strip_bytes) == JPEG_ERR_OK &&
+           strip_bytes == part->width * PANEL_STRIP_LINES * 3;
+}
 
-    // The controller needs up to 120 ms after a reset before it can be woken
-    // up; the driver itself only waits 10 ms.
-    vTaskDelay(pdMS_TO_TICKS(120));
 
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "panel init");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_invert_color(s_panel, invert), TAG, "panel invert");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_swap_xy(s_panel, true), TAG, "panel landscape");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_mirror(s_panel, !flip, flip), TAG, "panel direction");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "panel on");
+static bool part_unpack(part_t *part, int strip)
+{
+    if (jpeg_dec_process(part->decoder, &part->io) != JPEG_ERR_OK) {
+        return false;
+    }
 
-    return ESP_OK;
+    reduce_colours(part, panel_strip(strip));
+
+    return true;
+}
+
+
+static void right_task(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        bool ok = part_open(&s_right);
+
+        for (int strip = 0; strip < PANEL_STRIPS; strip++) {
+
+            xSemaphoreTake(s_right_may, portMAX_DELAY);
+
+            ok = ok && !s_give_up && part_unpack(&s_right, strip);
+
+            if (!ok) {
+                s_give_up = true;
+            }
+
+            // With the last strip, the other task may go on to the next
+            // picture.
+            if (strip == PANEL_STRIPS - 1) {
+                part_close(&s_right);
+            }
+
+            xSemaphoreGive(s_right_done);
+        }
+    }
 }
 
 
@@ -196,105 +316,131 @@ static esp_err_t panel_configure(uint8_t orientation)
 // PICTURES
 // ============================================================
 
-// Unpack a JPEG and draw it. The two strip buffers take turns:
-// esp_lcd_panel_draw_bitmap() first waits until the previous strip has been
-// sent, so the buffer that is unpacked into next is always free.
-static jpeg_error_t draw_jpeg(jpeg_dec_handle_t decoder, const uint8_t *data, size_t length,
-                              uint32_t *decode_us)
+typedef struct {
+    uint32_t unpack_us;         // time it took to unpack the left part
+    int32_t spare_us;           // see panel_begin()
+} show_info_t;
+
+
+// Unpack a picture and send it to the panel.
+//
+// This task unpacks the left part and sends the strips, the other task
+// unpacks the right part. There is memory for three strips, so both can be
+// ahead of the panel a little. When a part turns out to be damaged, the rest
+// of the picture is left out and the panel keeps showing what it has there.
+static bool show(const uint8_t *data, size_t left_bytes, size_t right_bytes, uint8_t options,
+                 show_info_t *info)
 {
-    jpeg_dec_io_t io = {
-        .inbuf = (uint8_t *)data,
-        .inbuf_len = (int)length,
-    };
+    s_left.data = data;
+    s_left.bytes = left_bytes;
+    s_right.data = data + left_bytes;
+    s_right.bytes = right_bytes;
+    s_give_up = false;
 
-    jpeg_dec_header_info_t info = { 0 };
+    int may = 0;                // strips the right part was allowed to unpack
+    int sent = 0;
+    int arrived = 0;
 
-    jpeg_error_t err = jpeg_dec_parse_header(decoder, &io, &info);
-
-    if (err != JPEG_ERR_OK) {
-        return err;
+    while (may < PANEL_STRIP_BUFFERS) {
+        xSemaphoreGive(s_right_may);
+        may++;
     }
 
-    if (info.width != LCD_WIDTH || info.height != LCD_HEIGHT) {
-        return JPEG_ERR_UNSUPPORT_FMT;
-    }
+    xTaskNotifyGive(s_right_task);
 
-    int strip_bytes = 0;
-    int strip_count = 0;
+    bool ok = part_open(&s_left);
 
-    if (jpeg_dec_get_outbuf_len(decoder, &strip_bytes) != JPEG_ERR_OK ||
-        jpeg_dec_get_process_count(decoder, &strip_count) != JPEG_ERR_OK ||
-        strip_bytes <= 0 || strip_bytes > STRIP_BYTES) {
-        return JPEG_ERR_UNSUPPORT_FMT;
-    }
+    for (int strip = 0; strip < PANEL_STRIPS; strip++) {
 
-    int y = 0;
+        // Wait until the memory for this strip is free.
+        if (ok && strip >= PANEL_STRIP_BUFFERS) {
+            panel_wait_strip();
+            arrived++;
+        }
 
-    for (int i = 0; i < strip_count && y < LCD_HEIGHT; i++) {
-
-        io.outbuf = s_strips[i & 1];
+        if (may <= strip) {
+            xSemaphoreGive(s_right_may);
+            may++;
+        }
 
         const int64_t start = esp_timer_get_time();
 
-        err = jpeg_dec_process(decoder, &io);
+        ok = ok && part_unpack(&s_left, strip);
 
-        *decode_us += (uint32_t)(esp_timer_get_time() - start);
+        info->unpack_us += (uint32_t)(esp_timer_get_time() - start);
 
-        if (err != JPEG_ERR_OK) {
-            return err;
+        if (!ok) {
+            s_give_up = true;
         }
 
-        int lines = io.out_size / (LCD_WIDTH * 2);
+        xSemaphoreTake(s_right_done, portMAX_DELAY);
 
-        if (lines <= 0) {
-            return JPEG_ERR_BAD_DATA;
+        ok = ok && !s_give_up;
+
+        // Start when all the memory is filled, so that nothing can hold up
+        // the panel once the picture is on its way.
+        if (!ok || strip < PANEL_STRIP_BUFFERS - 1) {
+            continue;
         }
 
-        if (lines > LCD_HEIGHT - y) {
-            lines = LCD_HEIGHT - y;
+        if (strip == PANEL_STRIP_BUFFERS - 1) {
+            info->spare_us = panel_begin(options);
         }
 
-        if (esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_WIDTH, y + lines, io.outbuf) != ESP_OK) {
-            return JPEG_ERR_FAIL;
+        while (sent <= strip) {
+            panel_send_strip(sent);
+            sent++;
         }
-
-        y += lines;
     }
 
-    return JPEG_ERR_OK;
+    while (arrived < sent) {
+        panel_wait_strip();
+        arrived++;
+    }
+
+    if (sent > 0) {
+        panel_end();
+    }
+
+    part_close(&s_left);
+
+    return ok;
 }
 
 
-static jpeg_error_t decoder_open(jpeg_dec_handle_t *decoder)
+static void show_picture(picture_t *picture)
 {
-    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    const int64_t start = esp_timer_get_time();
+    const int32_t waited = (int32_t)(start - picture->received_us);
 
-    // The panel wants the high byte first.
-    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
-    cfg.block_enable = true;
+    show_info_t info = { 0 };
 
-    return jpeg_dec_open(&cfg, decoder);
+    const bool ok = show(picture->data, picture->left_bytes, picture->right_bytes,
+                         s_options & ~PANEL_TURNED, &info);
+
+    const uint16_t sequence = picture->sequence;
+
+    xQueueSend(s_empty, &picture, portMAX_DELAY);
+
+    if (!ok) {
+        ESP_LOGW(TAG, "Picture %u is damaged", (unsigned)sequence);
+    }
+
+    pc_link_send_event("D %u %u %u %d %d %u", (unsigned)sequence, (unsigned)info.unpack_us,
+                       (unsigned)(esp_timer_get_time() - start), ok ? 1 : 0,
+                       (int)(waited + info.spare_us), (unsigned)panel_period_us());
 }
 
 
-// One picture from start to finish. A new decoder is used for each: it only
-// takes a moment, and a damaged picture cannot affect the next one.
-static bool show_jpeg(const uint8_t *data, size_t length, uint32_t *decode_us)
+static void show_standby(void)
 {
-    jpeg_dec_handle_t decoder = NULL;
+    const size_t left_bytes = (size_t)(standby_start[0] | (standby_start[1] << 8));
+    const uint8_t *left = standby_start + 2;
+    const size_t right_bytes = (size_t)(standby_end - left) - left_bytes;
 
-    jpeg_error_t err = decoder_open(&decoder);
+    show_info_t info = { 0 };
 
-    if (err == JPEG_ERR_OK) {
-        err = draw_jpeg(decoder, data, length, decode_us);
-        jpeg_dec_close(decoder);
-    }
-
-    if (err != JPEG_ERR_OK) {
-        ESP_LOGW(TAG, "Picture not shown (JPEG error %d, %u bytes)", (int)err, (unsigned)length);
-    }
-
-    return err == JPEG_ERR_OK;
+    show(left, left_bytes, right_bytes, s_options ^ (LCD_DEFAULT_TURNED ? PANEL_TURNED : 0), &info);
 }
 
 
@@ -306,8 +452,8 @@ static void display_task(void *arg)
 {
     (void)arg;
 
-    uint8_t orientation = s_orientation;
     bool standby = false;
+    uint8_t standby_options = 0;
 
     while (1) {
 
@@ -315,27 +461,8 @@ static void display_task(void *arg)
 
         xQueueReceive(s_ready, &picture, pdMS_TO_TICKS(100));
 
-        if (orientation != s_orientation) {
-            orientation = s_orientation;
-
-            if (panel_configure(orientation) != ESP_OK) {
-                ESP_LOGE(TAG, "Could not change the screen setup");
-            }
-
-            standby = false;
-        }
-
         if (picture != NULL) {
-            const int64_t start = esp_timer_get_time();
-            uint32_t decode_us = 0;
-
-            const bool ok = show_jpeg(picture->data, picture->length, &decode_us);
-            const uint16_t sequence = picture->sequence;
-
-            xQueueSend(s_empty, &picture, portMAX_DELAY);
-
-            pc_link_send_event("D %u %u %u %d", (unsigned)sequence, (unsigned)decode_us,
-                               (unsigned)(esp_timer_get_time() - start), ok ? 1 : 0);
+            show_picture(picture);
 
             standby = false;
             backlight_apply(s_backlight);
@@ -346,13 +473,12 @@ static void display_task(void *arg)
                 backlight_apply(s_backlight);
             }
         }
-        else if (!standby) {
-            uint32_t decode_us = 0;
-
-            show_jpeg(standby_start, (size_t)(standby_end - standby_start), &decode_us);
-            backlight_apply(LCD_STANDBY_BACKLIGHT);
-
+        else if (!standby || standby_options != s_options) {
+            standby_options = s_options;
             standby = true;
+
+            show_standby();
+            backlight_apply(LCD_STANDBY_BACKLIGHT);
         }
     }
 }
@@ -362,35 +488,19 @@ static void display_task(void *arg)
 // API
 // ============================================================
 
-esp_err_t display_init(void)
+// Take less memory for the pictures when there is not enough: the PC is told
+// how much there is, and makes them fit.
+static esp_err_t pictures_init(void)
 {
-    // Needs the pins for itself, so it comes first.
-    screen_check_run();
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 
-    ESP_RETURN_ON_ERROR(backlight_init(), TAG, "backlight");
-    ESP_RETURN_ON_ERROR(panel_init(), TAG, "bus");
-    ESP_RETURN_ON_ERROR(panel_configure(s_orientation), TAG, "setup");
-
-    // The JPEG unpacker needs 16-byte alignment, and DMA needs internal RAM.
-    for (int i = 0; i < 2; i++) {
-        s_strips[i] = heap_caps_aligned_calloc(16, 1, STRIP_BYTES,
-                                               MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        ESP_RETURN_ON_FALSE(s_strips[i] != NULL, ESP_ERR_NO_MEM, TAG, "strip buffer");
-    }
-
-    s_empty = xQueueCreate(JPEG_BUFFERS, sizeof(picture_t *));
-    s_ready = xQueueCreate(JPEG_BUFFERS, sizeof(picture_t *));
-
-    ESP_RETURN_ON_FALSE(s_empty != NULL && s_ready != NULL, ESP_ERR_NO_MEM, TAG, "queues");
-
-    // Take less when memory is short: the PC is told how much there is and
-    // makes its pictures fit.
-    for (size_t size = JPEG_MAX_BYTES; size >= 12 * 1024; size -= 4 * 1024) {
+    for (size_t size = JPEG_MAX_BYTES; size >= SMALLEST_PICTURE; size -= 2 * 1024) {
 
         int count = 0;
 
         while (count < JPEG_BUFFERS) {
-            s_pictures[count].data = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+            s_pictures[count].data = heap_caps_malloc(size, caps);
 
             if (s_pictures[count].data == NULL) {
                 break;
@@ -399,9 +509,11 @@ esp_err_t display_init(void)
             count++;
         }
 
-        if (count == JPEG_BUFFERS) {
-            s_jpeg_bytes = size;
-            break;
+        const bool enough_left = heap_caps_get_free_size(caps) >= MEMORY_TO_LEAVE;
+
+        if (count == JPEG_BUFFERS && (enough_left || size == SMALLEST_PICTURE)) {
+            s_picture_bytes = size;
+            return ESP_OK;
         }
 
         while (count > 0) {
@@ -409,11 +521,64 @@ esp_err_t display_init(void)
         }
     }
 
-    ESP_RETURN_ON_FALSE(s_jpeg_bytes > 0, ESP_ERR_NO_MEM, TAG, "picture buffers");
+    return ESP_ERR_NO_MEM;
+}
+
+
+static esp_err_t parts_init(void)
+{
+    part_t *parts[] = { &s_left, &s_right };
+
+    // The JPEG unpacker needs memory aligned to 16 bytes.
+    for (int i = 0; i < 2; i++) {
+        parts[i]->rgb = heap_caps_aligned_calloc(16, 1,
+                                                 (size_t)parts[i]->width * PANEL_STRIP_LINES * 3,
+                                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ESP_RETURN_ON_FALSE(parts[i]->rgb != NULL, ESP_ERR_NO_MEM, TAG, "strip");
+    }
+
+    s_right_may = xSemaphoreCreateCounting(PANEL_STRIPS, 0);
+    s_right_done = xSemaphoreCreateCounting(PANEL_STRIPS, 0);
+
+    ESP_RETURN_ON_FALSE(s_right_may != NULL && s_right_done != NULL, ESP_ERR_NO_MEM, TAG,
+                        "semaphores");
+
+    return ESP_OK;
+}
+
+
+esp_err_t display_init(void)
+{
+    // Needs the pins for itself, so it comes first.
+    screen_check_run();
+
+    // Do not push current into a short. A pin that is left alone means full
+    // brightness, as soon as the short is gone.
+    if (!screen_check_backlight_shorted()) {
+        ESP_RETURN_ON_ERROR(backlight_init(), TAG, "backlight");
+    }
+
+    ESP_RETURN_ON_ERROR(panel_init(), TAG, "panel");
+    ESP_RETURN_ON_ERROR(colours_init(), TAG, "colours");
+    ESP_RETURN_ON_ERROR(parts_init(), TAG, "parts");
+
+    s_empty = xQueueCreate(JPEG_BUFFERS, sizeof(picture_t *));
+    s_ready = xQueueCreate(JPEG_BUFFERS, sizeof(picture_t *));
+
+    ESP_RETURN_ON_FALSE(s_empty != NULL && s_ready != NULL, ESP_ERR_NO_MEM, TAG, "queues");
+
+    // The audio processing runs on core 1 at a much higher priority, and
+    // leaves enough time there for half of the unpacking.
+    if (xTaskCreatePinnedToCore(right_task, "display_right", DISPLAY_TASK_STACK, NULL,
+                                DISPLAY_TASK_PRIORITY, &s_right_task, 1) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_RETURN_ON_ERROR(pictures_init(), TAG, "picture buffers");
 
     if (xTaskCreatePinnedToCore(display_task, "display", DISPLAY_TASK_STACK, NULL,
                                 DISPLAY_TASK_PRIORITY, NULL, 0) != pdPASS) {
-        s_jpeg_bytes = 0;
+        s_picture_bytes = 0;
         return ESP_ERR_NO_MEM;
     }
 
@@ -422,17 +587,17 @@ esp_err_t display_init(void)
         xQueueSend(s_empty, &picture, 0);
     }
 
-    ESP_LOGI(TAG, "Screen ready: %dx%d at %d MHz, pictures up to %u bytes, %u bytes of RAM left",
-             LCD_WIDTH, LCD_HEIGHT, LCD_SPI_HZ / 1000000, (unsigned)s_jpeg_bytes,
+    ESP_LOGI(TAG, "Screen ready: pictures up to %u bytes, %u bytes of memory left",
+             (unsigned)s_picture_bytes,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     return ESP_OK;
 }
 
 
-size_t display_max_jpeg_bytes(void)
+size_t display_max_picture_bytes(void)
 {
-    return s_jpeg_bytes;
+    return s_picture_bytes;
 }
 
 
@@ -440,7 +605,7 @@ picture_t *display_get_empty_picture(void)
 {
     picture_t *picture = NULL;
 
-    if (s_jpeg_bytes == 0) {
+    if (s_picture_bytes == 0) {
         return NULL;
     }
 
@@ -452,6 +617,8 @@ picture_t *display_get_empty_picture(void)
 
 void display_show_picture(picture_t *picture)
 {
+    picture->received_us = esp_timer_get_time();
+
     xQueueSend(s_ready, &picture, portMAX_DELAY);
 }
 
@@ -468,7 +635,10 @@ void display_set_backlight(uint8_t level)
 }
 
 
-void display_set_orientation(bool flip, bool invert, bool swap_red_blue)
+void display_set_options(bool turned, bool inverted, bool swapped, bool fast)
 {
-    s_orientation = (uint8_t)((flip ? 1 : 0) | (invert ? 2 : 0) | (swap_red_blue ? 4 : 0));
+    s_options = (uint8_t)((turned ? PANEL_TURNED : 0) |
+                          (inverted ? PANEL_INVERTED : 0) |
+                          (swapped ? PANEL_SWAPPED : 0) |
+                          (fast ? PANEL_FAST : 0));
 }

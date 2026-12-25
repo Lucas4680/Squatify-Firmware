@@ -8,9 +8,14 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 // Uses the screen's pins as plain inputs and outputs, and hands them back in
 // their start-up state. Takes about 150 ms.
 void screen_check_run(void);
+
+// True when the backlight pin is held at GND or 3.3 V and must not be driven.
+bool screen_check_backlight_shorted(void);
 
 // The findings, one line of text each.
 int screen_check_note_count(void);
