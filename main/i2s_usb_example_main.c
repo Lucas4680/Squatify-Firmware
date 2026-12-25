@@ -21,9 +21,13 @@
 
 #include "usb_device_uac.h"
 
+#include "controls.h"
+#include "display.h"
 #include "max98390.h"
+#include "pc_link.h"
 #include "speaker_config.h"
 #include "speaker_dsp.h"
+#include "status_light.h"
 
 // With CONFIG_USB_DEVICE_UAC_AS_PART enabled the device is a USB speaker
 // plus a serial port that carries this log (see main/tusb). With it
@@ -56,7 +60,7 @@
 
 #define I2S_PORT                I2S_NUM_0
 
-#define STATUS_LED_GPIO         48
+// The screen, buttons, knob and light have their pins in ui_config.h.
 
 
 // ============================================================
@@ -139,8 +143,11 @@ _Static_assert(CONFIG_UAC_BYTES_PER_SAMPLE * 8 == AUDIO_BITS,
 #define MONITOR_TASK_STACK      4096
 #define MONITOR_TASK_PRIORITY   5
 
-#define STATUS_TASK_STACK       2048
-#define STATUS_TASK_PRIORITY    1
+// The task of the USB audio component that hands us each millisecond of
+// sound. It has to run before the next millisecond arrives, so it goes ahead
+// of the USB task (5), which is also busy with pictures for the screen.
+#define USB_SPK_TASK_NAME       "usb_spk_task"
+#define USB_SPK_TASK_PRIORITY   10
 
 
 // ============================================================
@@ -166,8 +173,6 @@ static QueueHandle_t audio_queue = NULL;
 static void audio_i2s_task(void *arg);
 
 static void audio_monitor_task(void *arg);
-
-static void status_led_task(void *arg);
 
 
 // ============================================================
@@ -702,6 +707,15 @@ static void usb_audio_init(void)
 
     ESP_ERROR_CHECK(uac_device_init(&config));
 
+    TaskHandle_t spk_task = xTaskGetHandle(USB_SPK_TASK_NAME);
+
+    if (spk_task != NULL) {
+        vTaskPrioritySet(spk_task, USB_SPK_TASK_PRIORITY);
+    }
+    else {
+        ESP_LOGW(TAG, "Task '%s' not found, its priority stays as it is", USB_SPK_TASK_NAME);
+    }
+
 #if CONFIG_USB_DEVICE_UAC_AS_PART
     // The USB stack is running: the log can now go to the USB serial port.
     usb_serial_log_usb_started();
@@ -860,42 +874,16 @@ static void audio_monitor_task(void *arg)
 
 
 // ============================================================
-// STATUS LED
+// APP MAIN
 // ============================================================
 
-static void status_led_init(void)
+static void warn_if_failed(esp_err_t err, const char *what)
 {
-    gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << STATUS_LED_GPIO,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-
-    ESP_ERROR_CHECK(gpio_config(&cfg));
-
-    gpio_set_level(STATUS_LED_GPIO, 0);
-}
-
-
-static void status_led_task(void *arg)
-{
-    (void)arg;
-
-    while (1) {
-        gpio_set_level(STATUS_LED_GPIO, 1);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-
-        gpio_set_level(STATUS_LED_GPIO, 0);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "The %s did not start: %s", what, esp_err_to_name(err));
     }
 }
 
-
-// ============================================================
-// APP MAIN
-// ============================================================
 
 void app_main(void)
 {
@@ -909,17 +897,6 @@ void app_main(void)
     ESP_LOGI(TAG, "ESP32-S3 / MAX98390 USB AUDIO");
     ESP_LOGI(TAG, "======================================");
 
-    // Status LED.
-    status_led_init();
-
-    xTaskCreate(
-        status_led_task,
-        "status_led",
-        STATUS_TASK_STACK,
-        NULL,
-        STATUS_TASK_PRIORITY,
-        NULL);
-
     // Amplifier: reset, I2C, full configuration. Stays off for now.
     const max98390_config_t amp_cfg = {
         .i2c_sda_gpio = I2C_SDA_GPIO,
@@ -929,7 +906,9 @@ void app_main(void)
         .i2c_addr = MAX98390_I2C_ADDR,
     };
 
-    ESP_ERROR_CHECK(max98390_init(&amp_cfg));
+    // Without the amplifier there is no sound, but the screen, the controls
+    // and the log still work, which helps to find out why.
+    bool amp_ok = max98390_init(&amp_cfg) == ESP_OK;
 
     // I2S clocks must run before the amplifier is enabled.
     i2s_init();
@@ -943,10 +922,25 @@ void app_main(void)
     audio_buffer_init();
 
     // Amplifier on.
-    ESP_ERROR_CHECK(max98390_enable());
+    if (amp_ok) {
+        amp_ok = max98390_enable() == ESP_OK;
+    }
+
+    if (!amp_ok) {
+        ESP_LOGE(TAG, "AMPLIFIER NOT RUNNING: no sound");
+        status_light_set_fault(true);
+    }
 
     // USB audio.
     usb_audio_init();
+
+    // Screen, light, buttons and knob. They come after everything that makes
+    // sound, so that sound gets the memory it needs first. A problem with one
+    // of them is logged and the rest carries on.
+    warn_if_failed(status_light_init(), "light");
+    warn_if_failed(display_init(), "screen");
+    warn_if_failed(controls_init(), "buttons and knob");
+    warn_if_failed(pc_link_init(), "PC link");
 
     ESP_LOGI(TAG, "======================================");
     ESP_LOGI(TAG, "USB AUDIO READY");

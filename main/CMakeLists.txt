@@ -1,8 +1,12 @@
 idf_component_register(
     SRCS
         "i2s_usb_example_main.c"
+        "controls.c"
+        "display.c"
         "max98390.c"
+        "pc_link.c"
         "speaker_dsp.c"
+        "status_light.c"
     INCLUDE_DIRS
         "."
         "tusb"
@@ -10,8 +14,16 @@ idf_component_register(
         esp_driver_i2s
         esp_driver_i2c
         esp_driver_gpio
+        esp_driver_ledc
+        esp_driver_pcnt
+        esp_driver_rmt
+        esp_driver_spi
+        esp_lcd
+        esp_new_jpeg
         esp_timer
         usb_device_uac
+    EMBED_FILES
+        "assets/standby.jpg"
     LDFRAGMENTS
         "linker.lf"
 )

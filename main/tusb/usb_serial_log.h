@@ -1,5 +1,6 @@
-// Sends the ESP log to the PC over the USB serial port that sits next to
-// the USB speaker on the same cable.
+// The USB serial port that sits next to the USB speaker on the same cable.
+// It sends the ESP log to the PC, and carries the conversation with the PC
+// app that draws the screen (see pc_link.h).
 //
 // The ESP32-S3 has one USB connection. Once the firmware turns it into a
 // USB speaker, the chip's built-in serial/JTAG port is gone, so the log
@@ -12,6 +13,9 @@
 // Only available when CONFIG_USB_DEVICE_UAC_AS_PART is enabled.
 
 #pragma once
+
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +31,18 @@ void usb_serial_log_install(void);
 // uac_device_init(). From here on, log output is also sent to the USB
 // serial port.
 void usb_serial_log_usb_started(void);
+
+// Send bytes to the PC as they are, in one piece: log lines from other tasks
+// never end up in the middle. Dropped when nobody has the port open or the
+// PC stops reading.
+void usb_serial_send(const char *data, size_t len);
+
+// Read up to max bytes that the PC has sent. Returns 0 when there are none.
+size_t usb_serial_read(uint8_t *dst, size_t max);
+
+// Have a function called when bytes from the PC are waiting. It runs in the
+// USB task and must return at once. Until one is set, input is thrown away.
+void usb_serial_set_rx_callback(void (*callback)(void));
 
 #ifdef __cplusplus
 }
