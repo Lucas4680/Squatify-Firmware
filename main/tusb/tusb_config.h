@@ -1,5 +1,5 @@
 // TinyUSB configuration for the combined device: USB audio plus a serial
-// port for the log.
+// port for the log and the PC app.
 //
 // This replaces the tusb_config.h that the usb_device_uac component uses
 // on its own, and is only used when CONFIG_USB_DEVICE_UAC_AS_PART is
@@ -81,14 +81,21 @@ extern "C" {
 // SERIAL PORT (CDC)
 // ============================================================
 //
-// One serial port, used to send the log to the PC. The transmit buffer is
-// large enough to hold the start-up messages that are replayed when a
-// terminal connects (see usb_serial_log.c).
+// One serial port. It sends the log to the PC, and receives the pictures
+// for the screen (see pc_link.h).
+//
+// The transmit buffer is large enough to hold the start-up messages that are
+// replayed when a terminal connects (see usb_serial_log.c).
+//
+// The endpoint buffer is what one USB transfer can hold. With 64 bytes, the
+// processor would have to start a new transfer for every single packet and
+// the pictures would arrive too slowly. With 2048, the USB hardware takes 32
+// packets in a row. The receive buffer has to be larger than that.
 
 #define CFG_TUD_CDC             1
-#define CFG_TUD_CDC_RX_BUFSIZE  64
+#define CFG_TUD_CDC_RX_BUFSIZE  8192
 #define CFG_TUD_CDC_TX_BUFSIZE  4096
-#define CFG_TUD_CDC_EP_BUFSIZE  64
+#define CFG_TUD_CDC_EP_BUFSIZE  2048
 
 #ifdef __cplusplus
 }

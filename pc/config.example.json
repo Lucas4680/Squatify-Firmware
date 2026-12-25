@@ -1,0 +1,15 @@
+{
+  "spotify_client_id": "",
+  "spotify_redirect_uri": "http://127.0.0.1:8888/callback",
+
+  "sound_device": "",
+  "serial_port": "",
+
+  "screen_flip": false,
+  "screen_invert": true,
+  "screen_swap_red_blue": false,
+
+  "show_other_players": true,
+  "volume_step": 2,
+  "picture_delay_ms": 0
+}

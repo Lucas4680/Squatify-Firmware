@@ -1,5 +1,5 @@
 // USB descriptors for the combined device: USB audio plus a serial port
-// for the log.
+// for the log and the PC app.
 //
 // The audio part is the usb_device_uac component's own descriptor macro, so
 // the speaker and microphone appear exactly as they did before. A serial

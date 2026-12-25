@@ -1,4 +1,4 @@
-// Log output over the USB serial port: see usb_serial_log.h.
+// The USB serial port: see usb_serial_log.h.
 //
 // This file is compiled as part of the TinyUSB component (see
 // main/CMakeLists.txt) and only when CONFIG_USB_DEVICE_UAC_AS_PART is on.
@@ -35,6 +35,9 @@ TU_VERIFY_STATIC(BOOT_LOG_SIZE + 512 <= CFG_TUD_CDC_TX_BUFSIZE,
 // How long a task may wait for another task that is writing to the port.
 #define WRITE_LOCK_WAIT_MS  20
 
+// How long usb_serial_send() waits for room in the transmit buffer.
+#define SEND_WAIT_MS        50
+
 
 static vprintf_like_t prev_vprintf = NULL;
 
@@ -46,7 +49,9 @@ static char boot_log[BOOT_LOG_SIZE];
 static size_t boot_len = 0;
 static portMUX_TYPE boot_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static bool terminal_connected = false;
+static volatile bool terminal_connected = false;
+
+static void (*volatile rx_callback)(void) = NULL;
 
 
 // ============================================================
@@ -200,10 +205,17 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
 }
 
 
-// Called by TinyUSB when the PC sends data. Nothing is done with input.
+// Called by TinyUSB when the PC sends data. It stays in the receive buffer
+// until usb_serial_read() takes it out; when that is full, the USB hardware
+// makes the PC wait.
 void tud_cdc_rx_cb(uint8_t itf)
 {
-    tud_cdc_n_read_flush(itf);
+    if (rx_callback != NULL) {
+        rx_callback();
+    }
+    else {
+        tud_cdc_n_read_flush(itf);
+    }
 }
 
 
@@ -226,4 +238,50 @@ void usb_serial_log_install(void)
 void usb_serial_log_usb_started(void)
 {
     usb_started = true;
+}
+
+
+void usb_serial_send(const char *data, size_t len)
+{
+    if (!usb_started || !terminal_connected || !tud_ready()) {
+        return;
+    }
+
+    for (int waited = 0; waited <= SEND_WAIT_MS; waited += 5) {
+
+        if (write_lock_take()) {
+
+            // All of it or nothing: half a message would only confuse.
+            const bool fits = tud_cdc_write_available() >= len;
+
+            if (fits) {
+                tud_cdc_write(data, (uint32_t)len);
+                tud_cdc_write_flush();
+            }
+
+            write_lock_give();
+
+            if (fits) {
+                return;
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5) > 0 ? pdMS_TO_TICKS(5) : 1);
+    }
+}
+
+
+size_t usb_serial_read(uint8_t *dst, size_t max)
+{
+    if (!usb_started) {
+        return 0;
+    }
+
+    return tud_cdc_read(dst, (uint32_t)max);
+}
+
+
+void usb_serial_set_rx_callback(void (*callback)(void))
+{
+    rx_callback = callback;
 }

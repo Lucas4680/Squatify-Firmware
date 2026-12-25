@@ -1,0 +1,22 @@
+# Sound: records what the PC plays (WASAPI loopback)
+PyAudioWPatch==0.2.12.9
+numpy>=2.1,<3
+
+# Drawing: the visualizer runs on the graphics card, text and menus in Skia
+moderngl==5.13.0
+skia-python==144.1
+pillow>=12,<14
+
+# Spotify, and Windows' own "now playing" feed
+spotipy==2.26.0
+requests>=2.32,<3
+winrt-runtime>=4.2,<5
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Media.Control
+winrt-Windows.Storage.Streams
+
+# Volume control and the USB serial link
+pycaw==20260927
+comtypes>=1.4.8
+pyserial==3.5
