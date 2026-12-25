@@ -28,6 +28,14 @@ PICTURE, BACKLIGHT, LIGHT, KEEP_ALIVE, SCREEN_SETUP, HELLO, HEADERS = 1, 2, 3, 4
 
 IN_FLIGHT = 3               # pictures on their way at the same time
 
+# A good button is closed for as long as the finger is on it.
+SHORTEST_PRESS = 20         # ms
+MOSTLY_CLOSED = 80          # percent of that time
+
+
+def good_contact(held, closed):
+    return held >= SHORTEST_PRESS and closed >= MOSTLY_CLOSED
+
 
 def message(kind, payload=b"", sequence=0):
     head = struct.pack("<2sBBHI", b"SQ", kind, 0, sequence & 0xFFFF, len(payload))
@@ -89,7 +97,8 @@ class Link:
     def __init__(self, port="", turned=False, inverted=False, swapped=False, fast=False):
         self._wanted = port
         self._setup = (turned, inverted, swapped, fast)
-        self.events = queue.SimpleQueue()   # ("button", name, pressed), ("knob", clicks)
+        # ("button", name, pressed), ("contact", name, ms, percent), ("knob", clicks)
+        self.events = queue.SimpleQueue()
         self.wake = threading.Event()       # set whenever something arrives
 
         self.connected = False
@@ -109,6 +118,7 @@ class Link:
         self.failed = 0
         self.lost_headers = False
         self._pressed = set()               # buttons that have worked
+        self._contacts = {}                 # of each button: presses, bad ones
 
         self._out = queue.Queue(maxsize=8)
         self._stop = threading.Event()
@@ -296,6 +306,8 @@ class Link:
                 wired = {"GND": " (wired to GND)", "3V3": " (wired to 3.3 V)"}
                 log.info("Button %s works%s", name, wired.get("".join(words[3:4]), ""))
             self.events.put(("button", name, pressed))
+            if not pressed:
+                self._contact(name, *(int(w) for w in words[4:6]))
         elif kind == "K":
             self.events.put(("knob", int(words[1])))
         elif kind == "N":
@@ -304,6 +316,18 @@ class Link:
         elif kind == "H":
             self._hello([int(w) for w in words[1:]])
         self.wake.set()
+
+    def _contact(self, name, held=None, closed=None):
+        """A press is over. Older firmware does not say how it was."""
+        self.events.put(("contact", name, held, closed))
+        if closed is None:
+            return
+        presses, bad = self._contacts.get(name, (0, 0))
+        presses, bad = presses + 1, bad + (not good_contact(held, closed))
+        if bad == 3 and presses <= 10:      # so it is said only once
+            log.warning("Button %s has a bad contact. What to do about it: see Buttons in pc/README.md",
+                        name)
+        self._contacts[name] = presses, bad
 
     def _shown(self, now, numbers):
         sequence, _, total, ok = numbers[:4]

@@ -71,7 +71,7 @@ recently played first.
 | Red and blue swapped | `swap_red_blue` in `config.json` |
 | Only about 29 pictures per second | the line "Screen speed" in `app.log`. If it says that the panel cannot be tested, try `fast_screen` in `config.json` |
 | Wrong dots or lines in the picture | set `LCD_SPI_HZ_FAST` to 0 in `main/ui_config.h`: slower, but safe |
-| A button does nothing | see below |
+| A button does nothing, or only sometimes | see below |
 | Knob turns the wrong way | `KNOB_REVERSED` in `main/ui_config.h` |
 | Two clicks for one step, or two steps per click | `KNOB_COUNTS_PER_CLICK` in `main/ui_config.h` |
 | Picture ahead of the sound | `picture_delay_ms` in `config.json` |
@@ -79,12 +79,37 @@ recently played first.
 Restart the app after a change to `config.json`. `main/ui_config.h` needs a
 new build and flash.
 
-**Buttons.** The first time a button is pressed, `app.log` says so, for example
-"Button next works (wired to GND)". If that line does not come, the press does
-not reach the ESP32. One leg of the button belongs to its pin, the other to GND
-(3.3 V works too). Of the four legs of a small push button, two and two are
-always connected: use two that are diagonally opposite. To test a pin without
-its button, touch it with a wire from GND.
+**Buttons.** To test them, quit the app (Ctrl+C in its window, or end Python in
+the Task Manager) and start this from the `pc` folder:
+
+    .venv\Scripts\python -m squatify --buttons
+
+Press every button ten times. Each press gives a line that says how good the
+contact was:
+
+| | |
+|---|---|
+| good | this button is fine |
+| bad contact | it touches only for moments, or only weakly. The speaker makes the best of it, but the button should be repaired |
+| no line at all | the press does not reach the ESP32 |
+
+A wire from GND shows which part is bad:
+
+1. Hold it against the leg of the button that goes to the ESP32. If nothing
+   arrives, it is the wire or a solder joint between the button and the ESP32.
+2. Hold it against the other leg, and press the button. If it is good now, the
+   button's connection to GND is bad.
+3. Otherwise it is the button itself. Flux can creep into it during soldering.
+   Unplug the speaker, put a few drops of isopropyl alcohol into the button,
+   press it many times and let it dry. If that does not help, replace it.
+
+Of the four legs of a small push button, two and two are always connected: use
+two that are diagonally opposite. One goes to the ESP32, the other to GND (or
+to 3.3 V, the speaker finds out which).
+
+The app keeps an eye on this too: `app.log` says "Button next works (wired to
+GND)" the first time one is pressed, and "Button next has a bad contact" if it
+does badly.
 
 Logs are in `%LOCALAPPDATA%\Squatify`: `app.log` for the app and `speaker.log`
 for the speaker. Once a minute `app.log` says how many pictures per second
@@ -105,6 +130,7 @@ reach the screen and how old they are.
 | `nowplaying.py`, `nowstate.py` | what Windows knows about the song |
 | `volume.py` | finds the speaker, sets its volume |
 | `link.py`, `packer.py` | USB connection, timing and packing of the pictures |
+| `buttons.py` | the button test |
 
 Font: Inter (SIL Open Font License, `squatify/assets/Inter-OFL.txt`).
 Icons: Lucide (ISC License).

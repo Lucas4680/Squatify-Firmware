@@ -1,4 +1,4 @@
-"""python -m squatify [--preview]"""
+"""python -m squatify [--preview | --buttons]"""
 
 import argparse
 import ctypes
@@ -41,6 +41,8 @@ def main():
     parser = argparse.ArgumentParser(prog="squatify", description=__doc__)
     parser.add_argument("--preview", action="store_true",
                         help="show the screen in a window, with keys as buttons; works without the speaker")
+    parser.add_argument("--buttons", action="store_true",
+                        help="test the buttons: says for every press how good the contact was")
     parser.add_argument("--standby", metavar="FILE",
                         help="save the speaker's standby picture (main/assets/standby.pic) and quit")
     options = parser.parse_args()
@@ -51,8 +53,13 @@ def main():
         Path(options.standby).write_bytes(standby_picture())
         return 0
     if not only_one():
-        log.warning("Squatify is already running")
+        log.warning("Squatify is already running. To quit it, press Ctrl+C in its window, or end "
+                    "Python in the Task Manager")
         return 1
+    if options.buttons:
+        from .buttons import test
+        test(cfg.load()["serial_port"])
+        return 0
 
     log.info("Squatify %s", __version__)
     stay_punctual()
