@@ -107,7 +107,7 @@ class Text:
         self._covers = face
         self._unicode = skia.Unicodes.ICU.Make()
         provider = tl.TypefaceFontProvider()
-        for weight in (400, 500, 600):
+        for weight in (400, 500, 600, 900):
             for optical in (14, 32):
                 provider.registerTypeface(self._instance(face, weight, optical),
                                           skia.String(f"Inter{weight}-{optical}"))

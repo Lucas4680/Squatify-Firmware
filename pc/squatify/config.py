@@ -42,10 +42,10 @@ DEFAULTS = {
     # Also show what a browser or another player plays while Spotify is not.
     "show_other_players": True,
 
-    # Quick flashing on a big drop, about 12 times per second. Can trigger
-    # seizures in people with photosensitive epilepsy, so it is off unless
-    # everyone who sees the screen is fine with it.
-    "strobe": False,
+    # Quick flashing on a big drop, about 12 times per second. It can trigger
+    # seizures in people with photosensitive epilepsy: switch it off if one of
+    # them could see the screen.
+    "strobe": True,
 
     # Volume change for one click of the knob, in percent.
     "volume_step": 2,
@@ -57,8 +57,9 @@ DEFAULTS = {
 # These corrected an earlier firmware, and would now do harm.
 OUTDATED = {"screen_flip", "screen_invert", "screen_swap_red_blue"}
 
-# record: 0 shows the ring, 1 the record.
-STATE_DEFAULTS = {"brightness": 80, "visuals": 100, "light": 60, "record": 0}
+# record: 0 shows the ring, 1 the record. ultra: what a big drop looks like, 0
+# the mega drop, 1 the ultra drop.
+STATE_DEFAULTS = {"brightness": 80, "visuals": 100, "light": 60, "record": 0, "ultra": 1}
 
 
 def _read_json(path, fallback):

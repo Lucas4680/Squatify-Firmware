@@ -102,6 +102,7 @@ class Visualizer:
 
         # -- the cover, and the one before it
         self.covers = []
+        self.newest = None                  # the last one, as it was prepared
         self.waiting = None                 # comes after the one that is coming in
         self.changing = 99.0                # seconds since the last change
         self.side = 1
@@ -159,6 +160,7 @@ class Visualizer:
         self.covers.append(self._upload(prepared))
 
     def _upload(self, prepared):
+        self.newest = prepared
         sharp, small = (self.gl.texture(size, 4, data) for size, data in prepared)
         for t in (sharp, small):
             t.repeat_x = t.repeat_y = False

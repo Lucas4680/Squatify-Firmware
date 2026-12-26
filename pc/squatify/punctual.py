@@ -34,6 +34,11 @@ def stay_punctual():
     sys.setswitchinterval(0.0005)
 
 
+def calm_down():
+    """For work that nobody waits for: everything else goes first."""
+    _kernel.SetPriorityClass(_kernel.GetCurrentProcess(), 0x4000)       # below normal
+
+
 def first_in_line():
     """The thread that calls this goes before others that want to run. It is
     for those that do little work, which has to happen in time."""

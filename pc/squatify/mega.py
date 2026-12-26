@@ -26,6 +26,7 @@ def _hash(n):
 class Mega:
     def __init__(self, strobe=False):
         self.strobe = strobe            # also flash quickly
+        self.off = False                # the ultra drop does it instead
         self.level = 0.0                # 0 nothing, 1 all of it
         self.tension = 0.0              # how much it was building up
         self.pull = Follower(0.0, 0.045, 0.03)
@@ -48,16 +49,16 @@ class Mega:
 
     def follow(self, m, dt, amount):
         """Once per picture, before anything is drawn."""
-        self.amount = amt = min(1.3, amount)
+        self.amount = amt = 0.0 if self.off else min(1.3, amount)
         if m.dropT < self.last_drop and m.dropT < 0.2:
             self.count = 0
             self.wild = m.kaleido
             self.roll.speed += 9.0 * m.drop_power * amt
             self.punch.speed += 9.0 * m.drop_power * amt
         self.last_drop = m.dropT
-        self.tension = max(m.build, self.tension * math.exp(-dt / 1.2)) if m.dropT > 1 else 0.0
+        self.tension = max(m.build, self.tension * math.exp(-dt / 1.2)) if m.dropT > 1 and not self.off else 0.0
         level = m.drop_power ** 2 * (1 - smooth(HOLD, END, m.dropT))
-        self.level = level * min(1.0, amount) * (1 - smooth(0.1, 0.5, m.build))
+        self.level = level * min(1.0, amt) * (1 - smooth(0.1, 0.5, m.build))
         L = self.level
 
         kick, snare = m.kicks[0] if m.kicks else None, m.snares[0] if m.snares else None

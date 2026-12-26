@@ -17,10 +17,16 @@ class Now:
     art: object = None          # picture that came from Windows
     art_id: int = 0
     in_step: bool = False       # Spotify's service agrees on the song
+    length: float = 0.0         # of the song in seconds, 0 if not known
 
     @property
     def song(self):
         return (self.title, self.artist)
+
+    @property
+    def seconds(self):
+        """How far into the song it is, or None."""
+        return self.progress * self.length if self.progress is not None and self.length > 0 else None
 
 
 def same_title(a, b):
@@ -52,12 +58,12 @@ def combine(windows, player):
             title=windows.title, artist=windows.artist, playing=windows.playing,
             progress=windows.progress(), source="windows", app=windows.app,
             is_spotify=windows.spotify, art_url=player.art_url if match else "",
-            art=windows.art, art_id=windows.art_id, in_step=match)
+            art=windows.art, art_id=windows.art_id, in_step=match, length=windows.duration)
     if player is not None and player.title:
         from_spotify = Now(
             title=player.title, artist=player.artist, playing=player.playing,
             progress=player.progress(), source="spotify", is_spotify=True,
-            art_url=player.art_url, in_step=True)
+            art_url=player.art_url, in_step=True, length=player.duration)
 
     # Whoever plays is shown. Spotify on this PC comes first, then Spotify on
     # a phone or elsewhere, then other players.

@@ -63,21 +63,41 @@ class Beat:
     """When to start on each picture. All times are those of
     time.perf_counter()."""
 
+    STEP = 0.0015           # so much earlier or later at most, from one picture to the next
+
     def __init__(self, period=1 / 60):
         self.lock = threading.Lock()
         self.period = period
         self.next = time.perf_counter()
+        self.wanted = None      # seconds that making a picture may take. None: no more than it does
+        self.room = period      # and what it may take at the moment
+        self.moved = 0.0        # how far the beat has been moved altogether
+        self.begun = self.next, 0.0     # when the last picture was to begin, and self.moved then
 
     def restart(self, period):
         with self.lock:
             self.period = period
             self.next = time.perf_counter()
 
-    def feedback(self, spare, period):
-        """A picture is on the screen, and could have come this much later."""
+    def feedback(self, spare, period, took, moved):
+        """A picture is on the screen, and could have come this much later.
+        took: the time from its beginning until it was on its way. moved: what
+        self.moved was then."""
         with self.lock:
             self.period += (period - self.period) * 0.2
-            self.next += max(-0.0015, min(0.0015, 0.12 * spare))
+            self.room = took + spare - (self.moved - moved)
+            by = 0.12 * spare
+            if self.wanted is not None:
+                # To the speaker, one refresh of its screen is as good as the
+                # next. Rather begin earlier than leave one out.
+                away = self.room - self.wanted
+                away -= self.period * round(away / self.period + 0.3)
+                self.room = self.wanted + away
+                by = 0.15 * away
+            by = max(-self.STEP, min(self.STEP, by))
+            self.next += by
+            self.moved += by
+            self.room -= by
 
     def take(self):
         """Go on to the next picture. Returns the time this one stands for.
@@ -92,6 +112,7 @@ class Beat:
                 self.next += self.period * int(late / self.period)
             this = self.next
             self.next += self.period
+            self.begun = this, self.moved
             return this
 
 
@@ -110,7 +131,7 @@ class Link:
 
         self.beat = Beat()
         self.lock = threading.Lock()
-        self._sent = {}                     # sequence: [start, bytes, arrived]
+        self._sent = {}                     # sequence: [start, bytes, arrived, and Beat.begun]
         self._sequence = 0
         self._arrived = 0.0                 # when the last picture did
         self.transfer = Average(0.014)
@@ -171,7 +192,7 @@ class Link:
             if headers:
                 data += message(HEADERS, headers)
             data = pad(data + message(PICTURE, picture, sequence))
-            self._sent[sequence] = [time.perf_counter(), len(data), 0.0]
+            self._sent[sequence] = [time.perf_counter(), len(data), 0.0, self.beat.begun]
         if not self._send(data):
             with self.lock:
                 self._sent.pop(sequence, None)
@@ -354,12 +375,14 @@ class Link:
         self.failed += 1 - ok
         if not ok:
             self.lost_headers = True
-        elif len(numbers) >= 6:
-            self.beat.feedback(numbers[4] / 1e6, numbers[5] / 1e6)
-        elif entry and entry[2]:
-            # Older firmware. How long did the picture wait for the screen?
-            waited = now - total / 1e6 - entry[2]
-            self.beat.feedback(waited - 0.004, self.drawing.value + 0.0005)
+        elif entry:
+            begun, moved = entry[3]
+            if len(numbers) >= 6:
+                self.beat.feedback(numbers[4] / 1e6, numbers[5] / 1e6, entry[0] - begun, moved)
+            elif entry[2]:
+                # Older firmware. How long did the picture wait for the screen?
+                waited = now - total / 1e6 - entry[2]
+                self.beat.feedback(waited - 0.004, self.drawing.value + 0.0005, entry[0] - begun, moved)
 
     def _hello(self, numbers):
         protocol, width, height, self.max_picture = numbers[:4]

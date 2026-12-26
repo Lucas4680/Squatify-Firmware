@@ -26,6 +26,7 @@ from .picker import PAGE, Flight, Picker, empty_cover, picker_art, square
 from .punctual import first_in_line, tidy_up
 from .spotify import Spotify
 from .ui import Line, Menu, Rail, Spectrum, Toast, Words, pause_badge
+from .ultra import Ultra
 from .visualizer import Visualizer
 from .volume import Speaker
 
@@ -72,6 +73,7 @@ class App:
         self.gpu = Gpu()
         self.visualizer = Visualizer(self.gpu, config["strobe"])
         self.canvas = Canvas(self.gpu)
+        self.ultra = Ultra(config["strobe"])
         self.packer = Packer()
         self.spectrum, self.words, self.line = Spectrum(), Words(), Line()
         self.rail, self.menu, self.toast, self.picker = Rail(), Menu(), Toast(), Picker()
@@ -88,6 +90,7 @@ class App:
         self.cover_job = None           # (key, future) being prepared
         self.cover_tiny = np.full((12, 12, 3), -99)
         self.song_since = 0.0
+        self.placed = 0.0               # when the listener last heard how far into the song it is
         self.asked_for_song = 0
         self.side = 1                   # where the current song came from
         self.went_back = -99.0          # when "previous" was pressed
@@ -102,7 +105,7 @@ class App:
         self.volume = 0.0
         self.selected = 0
         self.selected_uri = None
-        self.setting = 0
+        self.setting = self.setting_top = 0     # the chosen one, and the one next to the first button
         self.tiles = {}                 # address: pictures for the picker, being prepared
         self.library, self.cold = None, []
         self.shown = []                 # what the picker shows of it
@@ -134,6 +137,8 @@ class App:
         self.speaker.start()
         for part in (self.listener, self.windows, self.spotify, self.link):
             part.start()
+        if self.state["ultra"]:
+            self.ultra.start()
         log.info("Ready (graphics: %s)", self.gpu.name)
         tidy_up()
         try:
@@ -142,7 +147,7 @@ class App:
                 self._tick()
         finally:
             self.state.save()
-            for part in (self.link, self.spotify, self.windows, self.listener, self.speaker):
+            for part in (self.ultra, self.link, self.spotify, self.windows, self.listener, self.speaker):
                 part.stop()
 
     def _tick(self):
@@ -154,7 +159,8 @@ class App:
         ready = link.connected and link.max_picture > 0
         if not ready:
             self.sent_backlight = None
-        if (not ready and self.preview is None) or (ready and not link.may_send()):
+        self.ultra.large = seen = self.mirror.seen
+        if (not ready and self.preview is None and not seen) or (ready and not link.may_send()):
             link.wake.wait(0.05 if ready else 0.25)
             link.wake.clear()
             return
@@ -182,8 +188,10 @@ class App:
                 self.packer.forget()
             headers, picture = self.packer.pack(pixels, *link.sizes(), link.two_parts, link.half_turn)
             link.send_picture(headers, picture, self._extras(dt))
-        self.mirror.write(pixels)
-        self.prepare.add(time.perf_counter() - start)
+        self.mirror.write(pixels, seen and self.ultra.shown)
+        took = time.perf_counter() - start
+        self.prepare.add(took)
+        link.beat.wanted = self.ultra.share(took, link.beat.period, link.beat.room if ready else 1.0)
         self.frames += 1
         if self.preview is not None and self.preview.show(pixels) is False:
             self.running = False
@@ -197,13 +205,19 @@ class App:
         level = self.state["brightness"] / 100 * 255 * (0.3 if self._resting() else 1)
         if self.sent_backlight is None:
             self.s_backlight.jump(level)
-        backlight = max(3, round(self.s_backlight.to(level, dt)))
+        backlight = self.s_backlight.to(level, dt)
+        if self.ultra.backlight is not None:
+            backlight *= self.ultra.backlight
+        backlight = max(3, round(backlight))
         if backlight != self.sent_backlight:
             self.sent_backlight = backlight
             out += message(BACKLIGHT, bytes([backlight]))
         return out + message(LIGHT, bytes(self._light()))
 
     def _light(self):
+        if self.ultra.light is not None:
+            level = self.state["light"] / 100
+            return [int(clamp(255 * c * level, 0, 255)) for c in self.ultra.light]
         colour = np.asarray(self.look.layers[1] * 0.45 + self.look.layers[2] * 0.55) ** 2.2
         level = 0.10 + 0.55 * self.visualizer.light if self.now.title else 0.12 + 0.25 * self.visualizer.light
         level *= self.state["light"] / 100 * 0.5
@@ -255,7 +269,7 @@ class App:
             if pressed:
                 self.held[name] = now
                 self._press(name)
-            elif self.held.pop(name, None) is not None and name == "front4":
+            elif self.held.pop(name, None) is not None and name == "front4" and self.screen == "play":
                 self._switch_view()
         elif event[0] == "knob":
             self.touched = now
@@ -271,12 +285,16 @@ class App:
         elif self.screen == "picker":
             self._press_in_picker(name)
         elif self.screen == "settings":
-            if name != "knob":
-                self.setting = int(name[-1]) - 1
-            elif self.setting < 3:
-                self.setting += 1
-            else:
+            last = len(self._setting_rows()) - 1
+            row = self.setting_top + int(name[-1]) - 1 if name != "knob" else self.setting + 1
+            if name != "knob" and row == self.setting:
+                # Once more on the lowest or highest one: further that way.
+                row += (name == "front4") - (name == "front1")
+            if name == "knob" and row > last:
                 self._close()
+            else:
+                self.setting = clamp(row, 0, last)
+                self.setting_top = clamp(self.setting_top, self.setting - 3, self.setting)
         elif name == "knob":
             self.screen = "picker"
             self.rail_until = self.volume_until = -1
@@ -319,7 +337,7 @@ class App:
 
     def _open_settings(self):
         self.screen = "settings"
-        self.setting = 0
+        self.setting = self.setting_top = 0
         self.rail_until = self.volume_until = -1
 
     def _close(self):
@@ -372,6 +390,13 @@ class App:
                 if (clicks > 0) != bool(self.state["record"]):
                     self._switch_view()
                 return
+            if self.setting == 4:
+                if clicks > 0 and self.ultra.failed:
+                    self.toast.show("Needs a newer graphics card")
+                else:
+                    self.state["ultra"] = int(clicks > 0)
+                    self.save_state_at = time.perf_counter() + 2
+                return
             key = ("brightness", "visuals", "light")[self.setting]
             low, high = {"brightness": (5, 100), "visuals": (0, 150), "light": (0, 100)}[key]
             self.state[key] = clamp((self.state[key] // 5 + clicks) * 5, low, high)
@@ -419,11 +444,14 @@ class App:
         if now.song != before.song and not same_title(now.title, before.title):
             self.song_since = t
             self.asked_for_song = 0
-            self.listener.new_song()
+            self.listener.new_song(" - ".join(now.song).casefold() if now.title else None, now.seconds)
             self.side = -1 if t - self.went_back < 5 else 1
             self.went_back = -99.0
         if self.picked and (now.song != self.picked[1] or t > self.picked[2]):
             self.picked = None
+        if now.playing and now.seconds is not None and t > self.placed + 0.25:
+            self.placed = t
+            self.listener.place(now.seconds)
 
         # Windows already shows a new song: have Spotify's service catch up.
         waits = (0.3, 1.2, 2.5, 5.0, 10.0)
@@ -536,21 +564,32 @@ class App:
         rail = clamp(self.s_rail.to(1.0 if on_play and t < self.rail_until else 0.0, dt))
         volume = clamp(self.s_volume.to(1.0 if on_play and t < self.volume_until else 0.0, dt))
 
-        c, v = self.canvas, self.visualizer
+        c, v, visuals = self.canvas, self.visualizer, self.state["visuals"] / 100
+        ultra, on = self.ultra, bool(self.state["ultra"])
+        ultra.follow(on, m, dt, visuals, self.look, v.newest, tidy(now.title or ""))
+        v.mega.off = on and ultra.ready
         c.begin()
         below = picker < 0.995          # is there anything to see below the picker?
-        if below:
-            v.render(breathing(m, calm), self.look, dt, self.state["visuals"] / 100, live,
-                     bool(self.state["record"]), playing or not quiet)
+        normal = below and ultra.wants_screen
+        if below and not normal:
+            # Another world, and nothing on top but what buttons bring up.
+            self.gpu.out.color_attachments[0].write(ultra.world())
+            ultra.shown = not c.parts   # nothing was added so far
+        if normal:
+            v.render(breathing(m, calm), self.look, dt, visuals, live, bool(self.state["record"]),
+                     playing or not quiet)
             record = clamp(v.view.value)
             self.spectrum.draw(c, dt, m.bars, self.look.hot, (1 - calm) * (1 - 0.6 * settings), record)
-            words = (1 - smooth(0, 0.4, rail)) * (1 - smooth(0, 0.5, settings)) * (1 - smooth(0, 0.4, picker))
-            self._draw_words(now, dt, words * (1 - v.mega.hide), record, v.words * (1 - calm))
+        if below:
+            words = (1 - smooth(0, 0.4, rail)) * (1 - smooth(0, 0.5, settings)) * (1 - smooth(0, 0.4, picker)) * normal
+            if normal:
+                self._draw_words(now, dt, words * (1 - v.mega.hide), record, v.words * (1 - calm))
             self.line.draw(c, dt, 0.0 if self.picked else now.progress, self.volume, self.speaker.muted,
                            words, volume)
-            pause_badge(c, paused * (1 - settings) * (1 - 0.7 * rail), v.x / 3, v.y / 3)
+            if normal:
+                pause_badge(c, paused * (1 - settings) * (1 - 0.7 * rail), v.x / 3, v.y / 3)
             self.rail.draw(c, dt, self._rail_rows(), rail, self.look.layers[1])
-            self.menu.draw(c, dt, self._setting_rows(), self.setting, settings, self.look.layers[1])
+            self.menu.draw(c, dt, self._setting_rows(), self.setting, settings, self.look.layers[1], self.setting_top)
         else:
             v.light = 0.35 + 0.4 * pulse
 
@@ -559,9 +598,11 @@ class App:
         if self.flight:
             self._fly(dt)
         self.toast.draw(c, dt)
+        ultra.shown = ultra.shown and not c.parts
         c.finish()
         self.gpu.start()
-        return self.gpu.fetch()
+        pixels = self.gpu.fetch()
+        return ultra.finish(pixels) if normal else pixels
 
     def _draw_words(self, now, dt, alpha, record, flinch):
         if self.picked:
@@ -600,6 +641,7 @@ class App:
             ("visuals", "Visuals", s["visuals"] / 150, f"{s['visuals']}%"),
             ("light", "Light", s["light"] / 100, f"{s['light']}%" if s["light"] else "Off"),
             ("disc", "View", s["record"], ("Visualizer", "Vinyl")),
+            ("bolt", "Drops", 0 if self.ultra.failed else s["ultra"], ("Mega", "Ultra")),
         )
 
     def _draw_picker(self, m, pulse, f, dt):
