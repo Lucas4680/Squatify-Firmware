@@ -40,6 +40,10 @@ over the old folder and replace them all. Your `config.json` stays either way.
 Then run step 3 again and flash the speaker as well: the app and the firmware
 belong together. (The app still works with older firmware, only less smoothly.)
 
+`python -m squatify --mirror`, while the app is running, shows a big live copy
+of the speaker's screen. F11 or a double click fills the monitor, Esc goes
+back. Closing it does not affect the speaker.
+
 `python -m squatify --preview` shows the screen in a window. It also works
 without the speaker: arrow keys for tracks and the knob, Enter to press the
 knob, Space to play, 1 to 4 for the front buttons.

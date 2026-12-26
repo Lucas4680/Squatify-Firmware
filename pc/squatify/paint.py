@@ -167,34 +167,35 @@ class Text:
 
     def title(self, text):
         """The big title: up to three lines, as large as fits. Returns its
-        lines as (picture, y) and the height of all of them.
+        lines as (picture, x, y) and the height of all of them.
 
         The design has 98 px (32.7 here). Long words and long titles get
         smaller letters, so that whole words stay on one line.
         """
         def make():
             words = " ".join(text.split())
-            best = None
-            for size in (32.7, 30, 27.5, 25, 23, 21, 19, 17.5, 16):
+            for size in (32.7, 30, 27.5, 25, 23, 21, 19, 17.5, 16, 14.5, 13):
                 width = 100 if size > 26 else 112
-                p = self._paragraph(words, size, 600, -0.045 if size > 24 else -0.035, width)
-                lines = round(p.Height / self._line_height(size, words))
-                best = (p, size, width, lines)
-                if p.MinIntrinsicWidth <= width and lines <= 3:
+                p, lines, whole = self._set(words, size, width)
+                # A title that is only long is cut off at the end instead of
+                # getting tiny.
+                if whole and (lines <= 3 or size <= 16):
                     break
-            p, size, width, lines = best
             if lines > 3:
                 p, lines = self._shorten(words, size, width)
             # The design sets the lines tighter than the font does.
             step = self._line_height(size, words)
             tight = size * 0.98 if step < size * 1.3 else step * 0.86
-            w, h = width + 8, math.ceil(step + size * 0.12)
+            # Some letters reach a little over their own edge, such as A and
+            # Y, so there is room on the left as well.
+            edge = math.ceil(size * 0.1)
+            w, h = width + 8 + edge, math.ceil(step + size * 0.12)
             out = []
             for i in range(max(1, lines)):
                 def draw(c, top=size * 0.06 - i * step):
                     c.clipRect(skia.Rect.MakeWH(w, h))
-                    p.paint(c, 0, top)
-                out.append((self.sheet.add(w, h, draw), i * tight - size * 0.06))
+                    p.paint(c, edge, top)
+                out.append((self.sheet.add(w, h, draw), -edge, i * tight - size * 0.06))
             return out, tight * lines + (step - tight) / 2
 
         return self.sheet.get(("title", text), make)
@@ -202,18 +203,44 @@ class Text:
     def _line_height(self, size, text):
         return self._paragraph(text[:1] or "x", size, 600, 0, 5000).Height
 
+    def _set(self, text, size, width):
+        """Breaks a title into lines. Returns the paragraph, how many lines it
+        has, and whether all words stayed whole.
+
+        Skia does this too, but with letters as close together as these it
+        takes some words for shorter than they are, and then puts their last
+        letter on the next line. So it only does it for scripts that do not
+        have spaces between their words, or for a word that is too long.
+        """
+        spacing = -0.045 if size > 24 else -0.035
+
+        def fits(line):
+            return self._paragraph(line, size, 600, spacing, 5000).LongestLine <= width
+
+        words = text.split()
+        whole = all(fits(word) for word in words)
+        if whole:
+            lines = []
+            for word in words:
+                if lines and fits(lines[-1] + " " + word):
+                    lines[-1] += " " + word
+                else:
+                    lines.append(word)
+            return self._paragraph("\n".join(lines), size, 600, spacing, 5000), len(lines), True
+        p = self._paragraph(text, size, 600, spacing, width)
+        spaceless = 0 in self._covers.unicharsToGlyphs([ord(c) for c in text])
+        return p, round(p.Height / self._line_height(size, text)), spaceless and p.MinIntrinsicWidth <= width
+
     def _shorten(self, text, size, width):
-        step = self._line_height(size, text)
         low, high = 1, len(text)
         while low < high:
             middle = (low + high + 1) // 2
-            p = self._paragraph(text[:middle].rstrip() + "…", size, 600, -0.035, width)
-            if round(p.Height / step) <= 3:
+            if self._set(text[:middle].rstrip() + "…", size, width)[1] <= 3:
                 low = middle
             else:
                 high = middle - 1
-        p = self._paragraph(text[:low].rstrip() + "…", size, 600, -0.035, width)
-        return p, min(3, round(p.Height / step))
+        p, lines, _ = self._set(text[:low].rstrip() + "…", size, width)
+        return p, min(3, lines)
 
 
 # ------------------------------------------------------------------- canvas

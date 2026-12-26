@@ -42,6 +42,11 @@ DEFAULTS = {
     # Also show what a browser or another player plays while Spotify is not.
     "show_other_players": True,
 
+    # Quick flashing on a big drop, about 12 times per second. Can trigger
+    # seizures in people with photosensitive epilepsy, so it is off unless
+    # everyone who sees the screen is fine with it.
+    "strobe": False,
+
     # Volume change for one click of the knob, in percent.
     "volume_step": 2,
 

@@ -28,8 +28,10 @@ PICTURE, BACKLIGHT, LIGHT, KEEP_ALIVE, SCREEN_SETUP, HELLO, HEADERS = 1, 2, 3, 4
 
 IN_FLIGHT = 3               # pictures on their way at the same time
 
+SILENCE = 4                 # seconds without a word from the speaker
+
 # A good button is closed for as long as the finger is on it.
-SHORTEST_PRESS = 20         # ms
+SHORTEST_PRESS = 60         # ms
 MOSTLY_CLOSED = 80          # percent of that time
 
 
@@ -110,6 +112,7 @@ class Link:
         self.lock = threading.Lock()
         self._sent = {}                     # sequence: [start, bytes, arrived]
         self._sequence = 0
+        self._arrived = 0.0                 # when the last picture did
         self.transfer = Average(0.014)
         self.drawing = Average(0.017)
         self.rate = Average(900_000.0)      # bytes per second
@@ -262,11 +265,20 @@ class Link:
     def _read(self, port, broken):
         buffer = b""
         hello_at = 0.0
+        heard_at, silent = time.perf_counter(), False
         while not self._stop.is_set() and not broken.is_set():
             if not self.connected and time.perf_counter() - hello_at > 1.0:
                 hello_at = time.perf_counter()
                 self._send(pad(message(HELLO)))
-            buffer += port.read(max(1, port.in_waiting))
+            data = port.read(max(1, port.in_waiting))
+            # The speaker's log has several lines per second.
+            if data:
+                heard_at, silent = time.perf_counter(), False
+            elif self.connected and not silent and time.perf_counter() - heard_at > SILENCE:
+                silent = True
+                log.warning("The speaker does not answer any more. Unplug it and plug it in again. If this "
+                            "happens often, flash the current firmware")
+            buffer += data
             *lines, buffer = buffer.split(b"\n")
             for line in lines:
                 self._line(line)
@@ -292,11 +304,12 @@ class Link:
                 entry = self._sent.get(int(words[1]))
                 if entry:
                     entry[2] = now
-                    # The first of several waits for the others before it.
-                    taken = now - entry[0]
-                    self.transfer.add(min(0.1, taken))
+                    self.transfer.add(min(0.1, now - entry[0]))
+                    # It could only set off when the one before had arrived.
+                    taken = now - max(entry[0], self._arrived)
+                    self._arrived = now
                     if entry[1] > 4000:
-                        self.rate.add(entry[1] / max(0.001, taken))
+                        self.rate.add(min(1_200_000, entry[1] / max(0.001, taken)))
         elif kind == "D":
             self._shown(now, [int(w) for w in words[1:]])
         elif kind == "B":

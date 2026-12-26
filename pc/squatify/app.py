@@ -16,10 +16,11 @@ from .art import Covers
 from .audio import BANDS, Listener, Music
 from .gpu import Gpu
 from .link import BACKLIGHT, LIGHT, Average, Link, message
+from .mirror import Shared
 from .motion import Follower, Spring, clamp, smooth
 from .nowplaying import Windows
 from .nowstate import combine, same_title, tidy
-from .packer import Packer, jpeg_parts
+from .packer import STEPS, Packer, jpeg_parts
 from .paint import Canvas
 from .picker import PAGE, Flight, Picker, empty_cover, picker_art, square
 from .punctual import first_in_line, tidy_up
@@ -69,7 +70,7 @@ class App:
 
         # -- what is on the screen
         self.gpu = Gpu()
-        self.visualizer = Visualizer(self.gpu)
+        self.visualizer = Visualizer(self.gpu, config["strobe"])
         self.canvas = Canvas(self.gpu)
         self.packer = Packer()
         self.spectrum, self.words, self.line = Spectrum(), Words(), Line()
@@ -114,6 +115,8 @@ class App:
         self.s_backlight = Spring(0.0, 0.7)
         self.pulse = Follower(0.0, 0.05, 0.22)
         self.paused = False
+
+        self.mirror = Shared()          # for the window of --mirror
 
         # -- the loop
         self.prepare = Average(0.008)
@@ -179,6 +182,7 @@ class App:
                 self.packer.forget()
             headers, picture = self.packer.pack(pixels, *link.sizes(), link.two_parts, link.half_turn)
             link.send_picture(headers, picture, self._extras(dt))
+        self.mirror.write(pixels)
         self.prepare.add(time.perf_counter() - start)
         self.frames += 1
         if self.preview is not None and self.preview.show(pixels) is False:
@@ -209,9 +213,10 @@ class App:
         link = self.link
         if link.connected:
             log.info("%.0f pictures/s, %.0f ms from drawing to screen (drawing %.0f, USB %.0f, screen %.0f), "
-                     "quality %d, %d damaged", self.frames / (now - self.report_at + 60),
+                     "quality %d of %d, %d damaged", self.frames / (now - self.report_at + 60),
                      (link.latency.value + self.prepare.value) * 1000, self.prepare.value * 1000,
-                     link.transfer.value * 1000, link.drawing.value * 1000, self.packer.quality, link.failed)
+                     link.transfer.value * 1000, link.drawing.value * 1000, self.packer.step + 1,
+                     len(STEPS), link.failed)
         self.frames = 0
         self.report_at = now + 60
 
@@ -540,7 +545,7 @@ class App:
             record = clamp(v.view.value)
             self.spectrum.draw(c, dt, m.bars, self.look.hot, (1 - calm) * (1 - 0.6 * settings), record)
             words = (1 - smooth(0, 0.4, rail)) * (1 - smooth(0, 0.5, settings)) * (1 - smooth(0, 0.4, picker))
-            self._draw_words(now, dt, words, record, v.words * (1 - calm))
+            self._draw_words(now, dt, words * (1 - v.mega.hide), record, v.words * (1 - calm))
             self.line.draw(c, dt, 0.0 if self.picked else now.progress, self.volume, self.speaker.muted,
                            words, volume)
             pause_badge(c, paused * (1 - settings) * (1 - 0.7 * rail), v.x / 3, v.y / 3)
@@ -571,7 +576,7 @@ class App:
             }.get(self.spotify.status, ("Nothing playing", ("Press the knob", "to pick something")))
             self.words.set(title, hint, True)
         self.words.draw(self.canvas, dt, record, alpha, self.look.artist, flinch,
-                        (self.look.layers[3], self.look.split))
+                        (self.look.layers[3], self.look.split), [-x / 4 for x in self.visualizer.mega.shake])
 
     def _rail_rows(self):
         p = self.spotify.player
@@ -646,5 +651,5 @@ def standby_picture():
         words.draw(canvas, 1 / 60, 0.0, 1.0, look.artist)
         canvas.finish()
     gpu.start()
-    left, right = jpeg_parts(gpu.fetch(), 90)
+    left, right = jpeg_parts(gpu.fetch(), len(STEPS) - 6)
     return len(left).to_bytes(2, "little") + left + right

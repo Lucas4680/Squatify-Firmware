@@ -100,9 +100,10 @@ class Words:
         self.since = 0.0 if self.old else self.WAIT
         self.side = side
 
-    def draw(self, c, dt, record, alpha, rgb, flinch=0.0, ghosts=(WHITE, WHITE)):
+    def draw(self, c, dt, record, alpha, rgb, flinch=0.0, ghosts=(WHITE, WHITE), shake=(0.0, 0.0)):
         """record: 0 with the ring, 1 with the record. flinch: how far the
-        coloured shadows of the title jump out on a big hit."""
+        coloured shadows of the title jump out on a big hit. shake: moves
+        all of it, in pixels."""
         self.rgb = rgb
         with_ring, with_record = 1 - smooth(0.0, 0.42, record), smooth(0.55, 1.0, record)
         if self.now and alpha > 0.003:
@@ -115,13 +116,14 @@ class Words:
 
             def come(i, n, a):
                 p = stagger((self.since - self.WAIT) / self.ARRIVE, i, n, 0.66)
-                return self.side * 38 * (1 - p) ** 3, smooth(0, 0.7, p) * a * alpha
+                return self.side * 38 * (1 - p) ** 3 + shake[0], smooth(0, 0.7, p) * a * alpha
 
             if with_ring > 0.003:
-                self._ring(c, self.now, rgb, lambda i, n: come(i, n, with_ring), 14 * (1 - with_ring),
+                self._ring(c, self.now, rgb, lambda i, n: come(i, n, with_ring), 14 * (1 - with_ring) + shake[1],
                            flinch, ghosts)
             if with_record > 0.003:
-                self._record(c, self.now, rgb, lambda i, n: come(i, n, with_record), 10 * (1 - with_record))
+                self._record(c, self.now, rgb, lambda i, n: come(i, n, with_record),
+                             10 * (1 - with_record) + shake[1])
         self.since += dt
 
     @staticmethod
@@ -130,9 +132,9 @@ class Words:
         lines, height = c.text.title(title)
         top, n = round(158 - height), len(lines) + len(below)
         flinch = flinch / 3
-        for i, (picture, y) in enumerate(lines):
+        for i, (picture, x, y) in enumerate(lines):
             dx, a = move(i, n)
-            x, y = LEFT + dx, top + round(y) + dy
+            x, y = LEFT + x + dx, top + round(y) + dy
             if flinch > 0.05:
                 for tint, way in zip(ghosts, (flinch, -flinch)):
                     c.image(picture, x + way, y, 0.72 * a, tint)

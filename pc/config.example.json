@@ -9,6 +9,7 @@
   "invert_colours": false,
   "swap_red_blue": false,
   "fast_screen": false,
+  "strobe": false,
 
   "show_other_players": true,
   "volume_step": 2,
