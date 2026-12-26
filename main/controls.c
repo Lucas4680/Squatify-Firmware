@@ -18,6 +18,8 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 
+#include "hal/gpio_ll.h"
+
 #include "pc_link.h"
 #include "ui_config.h"
 
@@ -55,9 +57,13 @@ static const char *TAG = "CONTROLS";
 // bad contact may come back while the finger is still there, so there it
 // takes longer. It is a bad one if it lasted shorter than any finger does, or
 // had gaps that are longer than the normal bounce.
+//
+// Measured on the finished speaker: a normal press lasts 110 to 200 ms. When
+// a button is not pushed in all the way, the same press can be 22 ms of
+// contact, nothing for 160 ms, and 10 ms of contact again.
 #define RELEASE_MS              40
-#define RELEASE_BAD_MS          150
-#define SHORTEST_PRESS_MS       20
+#define RELEASE_BAD_MS          250
+#define SHORTEST_PRESS_MS       60
 #define LONGEST_BOUNCE_MS       10
 
 // A button that is down for this long is not pressed by a finger any more, but
@@ -159,13 +165,18 @@ static uint32_t now_ms(void)
 }
 
 
+// The pins are handled directly here, without the functions of the driver.
+// Those also check and set up everything else each time, and with hundreds of
+// scans per second that took 15 percent of a processor core. The screen needs
+// that time.
+
 // The levels of all button pins.
 static unsigned read_pins(void)
 {
     unsigned levels = 0;
 
     for (int i = 0; i < BUTTON_COUNT; i++) {
-        if (gpio_get_level(s_buttons[i].gpio)) {
+        if (gpio_ll_get_level(&GPIO, (uint32_t)s_buttons[i].gpio)) {
             levels |= 1U << i;
         }
     }
@@ -190,10 +201,25 @@ static unsigned stay_away(unsigned pins, unsigned levels)
 static void pull(unsigned pins, bool on)
 {
     for (int i = 0; i < BUTTON_COUNT; i++) {
-        if (pins & (1U << i)) {
-            gpio_set_pull_mode(s_buttons[i].gpio,
-                               !on ? GPIO_FLOATING :
-                               s_idle & (1U << i) ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
+
+        const uint32_t gpio = (uint32_t)s_buttons[i].gpio;
+        const bool idle_high = (s_idle & (1U << i)) != 0;
+
+        if (!(pins & (1U << i))) {
+            continue;
+        }
+
+        if (on && idle_high) {
+            gpio_ll_pulldown_dis(&GPIO, gpio);
+            gpio_ll_pullup_en(&GPIO, gpio);
+        }
+        else if (on) {
+            gpio_ll_pullup_dis(&GPIO, gpio);
+            gpio_ll_pulldown_en(&GPIO, gpio);
+        }
+        else {
+            gpio_ll_pullup_dis(&GPIO, gpio);
+            gpio_ll_pulldown_dis(&GPIO, gpio);
         }
     }
 }
@@ -203,8 +229,8 @@ static void push(unsigned pins, unsigned levels)
 {
     for (int i = 0; i < BUTTON_COUNT; i++) {
         if (pins & (1U << i)) {
-            gpio_set_level(s_buttons[i].gpio, (levels >> i) & 1);
-            gpio_output_enable(s_buttons[i].gpio);
+            gpio_ll_set_level(&GPIO, (uint32_t)s_buttons[i].gpio, (levels >> i) & 1);
+            gpio_ll_output_enable(&GPIO, (uint32_t)s_buttons[i].gpio);
         }
     }
 }
@@ -214,7 +240,7 @@ static void let_go(unsigned pins)
 {
     for (int i = 0; i < BUTTON_COUNT; i++) {
         if (pins & (1U << i)) {
-            gpio_output_disable(s_buttons[i].gpio);
+            gpio_ll_output_disable(&GPIO, (uint32_t)s_buttons[i].gpio);
         }
     }
 }
@@ -502,6 +528,11 @@ static esp_err_t buttons_init(void)
     for (int i = 0; i < BUTTON_COUNT; i++) {
         ESP_RETURN_ON_ERROR(gpio_set_drive_capability(s_buttons[i].gpio, GPIO_DRIVE_CAP_0),
                             TAG, "button pins");
+
+        // Connects the output to the pin. From here on, push() and let_go()
+        // only have to switch it on and off.
+        gpio_set_level(s_buttons[i].gpio, 1);
+        gpio_output_enable(s_buttons[i].gpio);
     }
 
     // The idle level is high, unless something stronger than the resistor
