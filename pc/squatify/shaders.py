@@ -9,6 +9,7 @@ these steps:
   SOFT    backdrop, glow and light rays, which have no fine detail, 320 x 240
   MAIN    all of it together with the cover or the record, 640 x 480
   SHRINK  down to the 320 x 240 of the screen
+  MEGA    the same on a big drop, when everything goes wild
   FLAT    text, icons, pictures and boxes on top of it
 
 Nothing in here changes at random from one picture to the next. That would be
@@ -353,6 +354,104 @@ in vec2 v;
 out vec4 o;
 uniform sampler2D src;
 void main() { o = vec4(texture(src, vec2(v.x, 1. - v.y)).rgb, 1.); }
+"""
+
+# ---------------------------------------------------------------------- MEGA
+
+# A big drop, and the last seconds before it. This takes the place of SHRINK
+# and bends, breaks and multiplies the finished picture. See mega.py for what
+# happens when.
+MEGA = COMMON + """
+out vec4 o;
+uniform sampler2D src;
+uniform float uRc,uPunch,uRoll,uSplit,uFlash,uNegative,uTunnel,uSpeed,uTwist,uFold,uSlice,uSeed,uPull,uStar,uShard,uTurnS,uBeat,uKeep,uTiles,uHue;
+uniform vec2 uShake,uBlast;                 // the blast: radius, strength
+uniform vec3 uHot,uTint,uTint2,uWave[4];    // the waves: radius, width, force
+uniform vec2 uCen[26];                      // the pieces of the cover
+const int N=26;
+vec2 mir(vec2 u){return 1.-abs(1.-mod(u,2.));}
+vec3 tap(vec2 p){return texture(src,mir(uv(p))).rgb;}
+vec3 hue(vec3 c,float a){const vec3 k=vec3(.57735);float s=sin(a),z=cos(a);return c*z+cross(k,c)*s+k*dot(k,c)*(1.-z);}
+vec2 rot(vec2 q,float a){float c=cos(a),s=sin(a);return vec2(q.x*c-q.y*s,q.x*s+q.y*c);}
+// Which piece of the broken cover is here? Returns its place in the whole one.
+bool piece(vec2 q,out vec2 from,out float edge){
+  bool hit=false;
+  for(int i=0;i<N;i++){
+    vec2 c=uCen[i];float a=h(c*91.),b=h(c*57.+3.);
+    vec2 x=rot(q-c-c*uShard*(1.1+2.1*a)-vec2(b-.5,a-.5)*uShard*.8,(b-.5)*uTurnS)/(1.+uShard*.35*a)+c;
+    if(dot(x,x)>1.)continue;
+    float mine=distance(x,c),other=9.;
+    for(int j=0;j<N;j++)if(j!=i)other=min(other,distance(x,uCen[j]));
+    if(mine>other)continue;
+    hit=true;from=x;edge=other-mine;
+  }
+  return hit;
+}
+void main(){
+  vec2 p=v*vec2(960.,720.);
+  // slices of the picture jump to the side
+  float s=floor(p.y/720.*11.+3.*h(vec2(uSeed,2.)));
+  if(uSlice>.5&&h(vec2(s,uSeed+7.))>.42)p.x+=(h(vec2(s,uSeed))-.5)*2.*uSlice;
+  // many small screens, every other one mirrored
+  if(uTiles>1.5){vec2 t=(p/vec2(960.,720.)-.5)*uTiles+.5+vec2(uSpeed*.5,0.);p=mir(t)*vec2(960.,720.);}
+  vec2 d=p+uShake-uC;
+  d=rot(d,uRoll)/uPunch;
+  float r=length(d);
+
+  // sucked into the middle
+  if(uPull>.001){d=rot(d,uPull*2.6*exp(-r/330.))*(1.+uPull*uPull*7.+uPull*.8*exp(-r/200.));r=length(d);}
+  // folded into a mandala
+  if(uFold>.5){float w=TAU/12.,a=atan(d.y,d.x)+uT*.9;a=abs(mod(a,2.*w)-w)-w*.5;d=r*vec2(-cos(a),sin(a));}
+  // shockwaves bend what they pass
+  vec2 n=d/max(r,1.);
+  for(int i=0;i<4;i++){float x=(r-uWave[i].x)/uWave[i].y;d-=n*uWave[i].z*x*exp(-x*x);}
+
+  // smeared away from the middle, each colour by a different amount
+  vec3 col=vec3(0.);
+  if(uSplit<.004)col=tap(uC+d);
+  else{
+    vec3 all=vec3(0.);
+    for(int i=0;i<12;i++){float k=(float(i)+.5)/12.;vec3 w=max(vec3(1.-2.*k,1.-abs(2.*k-1.),2.*k-1.),.04);all+=w;col+=w*tap(uC+d*(1.+uSplit*(.35-k)));}
+    col/=all;
+  }
+  if(uPull>.05){vec2 u=uv(uC+d);vec2 e=smoothstep(vec2(-.02),vec2(.05),u)*smoothstep(vec2(-.02),vec2(.05),1.-u);col*=mix(1.,e.x*e.y,smoothstep(.05,.35,uPull));}
+
+  r=length(d);float an=atan(d.y,d.x),room=mix(uKeep,1.,smoothstep(250.,560.,p.x));
+  // an endless spiral of covers that comes towards you
+  if(uTunnel>.002&&r>uRc){
+    const float LN=.62;float lr=log(r/uRc),x=lr/LN-uSpeed,ph=fract(x),k=floor(x);
+    float a=an+uTwist*lr+k*.7+uSpeed*.5;
+    vec3 t=tap(uC+uRc*.97*exp((ph-1.)*LN)*vec2(cos(a),sin(a)));
+    t=pow(t,vec3(1.15))*smoothstep(0.,.10,ph)*(1.-smoothstep(.90,1.,ph));
+    t+=mix(uTint,uTint2,fract(k*.5))*(exp(-pow((ph-.03)/.035,2.)))*(.9+1.4*uBeat);
+    // and streaks of light with it
+    float c=an*TAU*6.,cell=floor(c),f=h(vec2(mod(cell,237.),4.));
+    float run=fract(lr*.55-uSpeed*(1.2+1.6*f)+f*9.);
+    t+=mix(uHot,uTint2,f)*step(.62,f)*smoothstep(.72,1.,run)*(1.-pow(abs(fract(c)*2.-1.),2.))*(.6+uBeat);
+    t=max(hue(t,uHue+k*.9+lr*.8),0.)*1.25;
+    float in_=uTunnel*smoothstep(0.,.22,lr);
+    t*=in_*room*(.70+.80*uBeat);
+    // The rest gets darker, so that the tunnel stands out.
+    col=1.-(1.-min(col*mix(1.,.34,in_),1.))*(1.-min(t,1.));
+  }
+  else if(uHue!=0.)col=mix(col,max(hue(col,uHue),0.),.55*uTunnel*uBeat);
+  // the cover in pieces, and what was behind it
+  if(uShard>.004&&r<uRc*4.5){
+    vec2 q=d/uRc,from;float edge,l=length(q);
+    if(l<1.)col=uHot*(1.5*exp(-l*l*3.2))+uTint*.8*exp(-l*1.4);
+    if(piece(q,from,edge)){
+      vec3 c=tap(uC+from*uRc*.985);
+      col=c*(1.+.5*uShard)+uHot*(1.-smoothstep(.0,.05,edge))*.9*min(1.,uShard*4.);
+    }
+  }
+  // the blast: a wall of light that runs over the screen
+  if(uBlast.y>.003){float x=(r-uBlast.x);col+=(uHot*exp(-pow(x/46.,2.))*1.5+uTint*smoothstep(-420.,0.,x)*step(x,0.)*.75)*uBlast.y;}
+  col+=uHot*uStar*(exp(-length(p-uC)/16.)*1.6+.55*exp(-length(p-uC)/70.)+.5*exp(-abs(p.y-uC.y)/3.)*exp(-abs(p.x-uC.x)/300.));
+  col=mix(col,1.-min(col,1.),uNegative);
+  col=mix(col,mix(uHot,vec3(1.),.7),uFlash);
+  float lum=dot(col,vec3(.3,.59,.11));
+  o=vec4(clamp(mix(vec3(lum),col,1.+.35*uTunnel),0.,1.),1.);
+}
 """
 
 # ---------------------------------------------------------------------- FLAT

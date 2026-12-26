@@ -15,6 +15,7 @@ from PIL import Image
 from . import shaders
 from .audio import BANDS
 from .gpu import Gpu, H, Program, W
+from .mega import Mega
 from .motion import Follower, Spring, clamp, mix, smooth
 
 BIG = 640, 480                              # shapes and the finished picture
@@ -23,8 +24,8 @@ FLOW = 480, 360                             # the flowing glow
 TAU = 2 * math.pi
 HALF = 128                                  # points along half of the ring; the rest is its mirror
 BARS = 192
-MAX_SPARKS = 420
-MAX_LINES = 1200
+MAX_SPARKS = 420                            # three times as many on a big drop
+MAX_LINES = 3600
 
 RING = 706, 284, 246                        # middle and radius
 RECORD = 770, 200, 466
@@ -39,7 +40,7 @@ def _hash(n):
 
 
 class Visualizer:
-    def __init__(self, gpu=None):
+    def __init__(self, gpu=None, strobe=False):
         self.gpu = gpu = gpu or Gpu()
         self.gl = gl = gpu.gl
         self.p_ring, self.v_ring = gpu.full_screen(shaders.RING)
@@ -47,6 +48,7 @@ class Visualizer:
         self.p_soft, self.v_soft = gpu.full_screen(shaders.SOFT)
         self.p_main, self.v_main = gpu.full_screen(shaders.MAIN)
         self.p_shrink, self.v_shrink = gpu.full_screen(shaders.SHRINK)
+        self.p_mega, self.v_mega = gpu.full_screen(shaders.MEGA)
         self.p_line = Program(gl, shaders.LINE_VS, shaders.LINE_FS)
         self.lines = gl.buffer(reserve=MAX_LINES * 36, dynamic=True)
         self.v_line = gl.vertex_array(self.p_line.program,
@@ -91,6 +93,8 @@ class Visualizer:
         self.words = 0.0                    # how hard the title flinches
         self.light = 0.0                    # for the light in the speaker
 
+        self.mega = Mega(strobe)
+
         # -- ring or record
         self.view = Spring(0.0, 0.85, 0.06)
         self.spin = Spring(0.0, 1.1)        # angle of the cover
@@ -98,6 +102,7 @@ class Visualizer:
 
         # -- the cover, and the one before it
         self.covers = []
+        self.newest = None                  # the last one, as it was prepared
         self.waiting = None                 # comes after the one that is coming in
         self.changing = 99.0                # seconds since the last change
         self.side = 1
@@ -155,6 +160,7 @@ class Visualizer:
         self.covers.append(self._upload(prepared))
 
     def _upload(self, prepared):
+        self.newest = prepared
         sharp, small = (self.gl.texture(size, 4, data) for size, data in prepared)
         for t in (sharp, small):
             t.repeat_x = t.repeat_y = False
@@ -208,6 +214,9 @@ class Visualizer:
         quiet = self.quiet.to(0.25 if m.hush >= 0 else 1.0, dt)
         loud = self.loud.to(1.0 if m.loud else 0.0, dt)
 
+        mega = self.mega.follow(m, dt, amount)
+        amount *= 1 + 0.45 * mega           # taller spikes
+
         w = clamp(self.view.to(1.0 if record else 0.0, dt), 0.0, 1.0)
         self.glow = (1 - smooth(0.0, 0.8, w)) ** 1.5
         push, fade, off = self._change_cover(dt)
@@ -221,7 +230,7 @@ class Visualizer:
         size = (1 + 0.045 * K + 0.02 * math.sin(T * 1.3)) * self.squeeze.to(slow, dt)
         size *= 1 + 0.010 * m.build * math.sin(T * 44)
         if m.dropT < 2:
-            size *= 1 + 0.34 * m.drop_power * math.exp(-4.2 * m.dropT) * math.cos(11 * m.dropT)
+            size *= 1 + 0.50 * m.drop_power * math.exp(-3.6 * m.dropT) * math.cos(11 * m.dropT)
         dx, dy = self._shove(m, dt, amount)
         side = self.way.to(-1.0 if m.bar % 2 else 1.0, dt)
 
@@ -247,7 +256,8 @@ class Visualizer:
         self._finish(live, w, cover, push, fade, off, hush, dt)
 
         # For the title, which flinches on the big hits, and the light.
-        self.words = amount * max(0.0, 1.2 * impact - 0.25, 0.5 * m.K if m.accent else 0.0) * 9
+        self.words = amount * max(0.0, 1.2 * impact - 0.25, 0.5 * m.K if m.accent else 0.0,
+                                  0.9 * self.mega.beat * mega) * (9 + 12 * mega)
         self.light = (clamp(0.30 + 0.75 * K + 0.5 * m.wob * E + 0.9 * impact, 0, 1.4)
                       * (0.1 if m.hush >= 0 else 1) * clamp(0.35 + E, 0, 1))
 
@@ -288,7 +298,7 @@ class Visualizer:
     # ---------------------------------------------------------------- sparks
 
     def _spawn(self, n, v0, v1, hot):
-        n = min(n, MAX_SPARKS - len(self.sp))
+        n = min(n, round(MAX_SPARKS * (1 + 2 * self.mega.level)) - len(self.sp))
         if n <= 0:
             return
         rnd, D = self.rnd.random, self.outline.value
@@ -318,9 +328,10 @@ class Visualizer:
         self.last_drop = m.dropT
 
         if new_drop:
-            self._spawn(round(260 * m.drop_power * amt), 160, 1100, 0.12)
+            self._spawn(round(700 * m.drop_power ** 2 * amt), 200, 1900, 0.25)
         elif kick and kick.id != self.last_kick and kick.dt < 0.12:
-            self._spawn(round(46 * kick.v * amt), 160, 720, 0.12)
+            self._spawn(round(46 * kick.v * amt * (1 + 2.5 * self.mega.level)), 160,
+                        720 + 700 * self.mega.level, 0.12)
         if kick:
             self.last_kick = kick.id
         if snare and snare.id != self.last_snare:
@@ -375,6 +386,19 @@ class Visualizer:
                     parts += self._bolt((math.cos(a) * (self.R + 4), math.sin(a) * (self.R + 4)),
                                         (math.cos(b) * far, math.sin(b) * far), h.id * 13 + i * 71,
                                         0.8 + 2.2 * h.dt, min(1.0, glow * self.amt * loud))
+        # On a big drop, lightning strikes on every kick, to the edge of the
+        # screen, and all at once at the start.
+        big = self.mega.level
+        kick = m.kicks[0] if m.kicks else None
+        if big > 0.02 and kick and kick.dt < 0.40:
+            glow = math.exp(-kick.dt / 0.11) + 0.8 * math.exp(-((kick.dt - 0.17) / 0.04) ** 2)
+            seed = kick.id * 17
+            for i in range(16 if m.dropT < 0.6 else 7):
+                a = _hash(seed + i * 3) * TAU
+                b = a + (_hash(seed + i * 7) - 0.5) * 0.9
+                parts += self._bolt((math.cos(a) * (self.R + 4), math.sin(a) * (self.R + 4)),
+                                    (math.cos(b) * 860, math.sin(b) * 860), seed + i * 71, 0.9 + 1.6 * kick.dt,
+                                    min(1.0, glow * big))
         if not parts:
             return 0
         data = np.concatenate(parts)[:MAX_LINES].astype(np.float32)
@@ -524,5 +548,10 @@ class Visualizer:
 
         self.gpu.out.use()
         self.t_big.use(0)
+        if self.mega.busy:
+            self.p_mega.set(src=0, uC=(self.x + off * w, self.y), uHot=tuple(k.hot), uTint=tuple(k.layers[1]),
+                            uTint2=tuple(k.layers[3]), **self.mega.numbers(m, dt, cover))
+            self.v_mega.render(gl.TRIANGLES, 3)
+            return
         self.p_shrink.set(src=0)
         self.v_shrink.render(gl.TRIANGLES, 3)

@@ -52,7 +52,7 @@
 //                                     come <spare us> later; the best time
 //                                     from one picture to the next is
 //                                     <period us>
-//   B <button> <1 or 0> <pin>, K <clicks>   see controls.h
+//   B ..., K ...                      buttons and knob, see controls.h
 //   N <text>                          something the user should know, sent
 //                                     before the answer to a hello
 

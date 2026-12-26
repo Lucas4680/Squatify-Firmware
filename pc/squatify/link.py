@@ -28,6 +28,16 @@ PICTURE, BACKLIGHT, LIGHT, KEEP_ALIVE, SCREEN_SETUP, HELLO, HEADERS = 1, 2, 3, 4
 
 IN_FLIGHT = 3               # pictures on their way at the same time
 
+SILENCE = 4                 # seconds without a word from the speaker
+
+# A good button is closed for as long as the finger is on it.
+SHORTEST_PRESS = 60         # ms
+MOSTLY_CLOSED = 80          # percent of that time
+
+
+def good_contact(held, closed):
+    return held >= SHORTEST_PRESS and closed >= MOSTLY_CLOSED
+
 
 def message(kind, payload=b"", sequence=0):
     head = struct.pack("<2sBBHI", b"SQ", kind, 0, sequence & 0xFFFF, len(payload))
@@ -53,21 +63,41 @@ class Beat:
     """When to start on each picture. All times are those of
     time.perf_counter()."""
 
+    STEP = 0.0015           # so much earlier or later at most, from one picture to the next
+
     def __init__(self, period=1 / 60):
         self.lock = threading.Lock()
         self.period = period
         self.next = time.perf_counter()
+        self.wanted = None      # seconds that making a picture may take. None: no more than it does
+        self.room = period      # and what it may take at the moment
+        self.moved = 0.0        # how far the beat has been moved altogether
+        self.begun = self.next, 0.0     # when the last picture was to begin, and self.moved then
 
     def restart(self, period):
         with self.lock:
             self.period = period
             self.next = time.perf_counter()
 
-    def feedback(self, spare, period):
-        """A picture is on the screen, and could have come this much later."""
+    def feedback(self, spare, period, took, moved):
+        """A picture is on the screen, and could have come this much later.
+        took: the time from its beginning until it was on its way. moved: what
+        self.moved was then."""
         with self.lock:
             self.period += (period - self.period) * 0.2
-            self.next += max(-0.0015, min(0.0015, 0.12 * spare))
+            self.room = took + spare - (self.moved - moved)
+            by = 0.12 * spare
+            if self.wanted is not None:
+                # To the speaker, one refresh of its screen is as good as the
+                # next. Rather begin earlier than leave one out.
+                away = self.room - self.wanted
+                away -= self.period * round(away / self.period + 0.3)
+                self.room = self.wanted + away
+                by = 0.15 * away
+            by = max(-self.STEP, min(self.STEP, by))
+            self.next += by
+            self.moved += by
+            self.room -= by
 
     def take(self):
         """Go on to the next picture. Returns the time this one stands for.
@@ -82,6 +112,7 @@ class Beat:
                 self.next += self.period * int(late / self.period)
             this = self.next
             self.next += self.period
+            self.begun = this, self.moved
             return this
 
 
@@ -89,7 +120,8 @@ class Link:
     def __init__(self, port="", turned=False, inverted=False, swapped=False, fast=False):
         self._wanted = port
         self._setup = (turned, inverted, swapped, fast)
-        self.events = queue.SimpleQueue()   # ("button", name, pressed), ("knob", clicks)
+        # ("button", name, pressed), ("contact", name, ms, percent), ("knob", clicks)
+        self.events = queue.SimpleQueue()
         self.wake = threading.Event()       # set whenever something arrives
 
         self.connected = False
@@ -99,8 +131,9 @@ class Link:
 
         self.beat = Beat()
         self.lock = threading.Lock()
-        self._sent = {}                     # sequence: [start, bytes, arrived]
+        self._sent = {}                     # sequence: [start, bytes, arrived, and Beat.begun]
         self._sequence = 0
+        self._arrived = 0.0                 # when the last picture did
         self.transfer = Average(0.014)
         self.drawing = Average(0.017)
         self.rate = Average(900_000.0)      # bytes per second
@@ -109,6 +142,7 @@ class Link:
         self.failed = 0
         self.lost_headers = False
         self._pressed = set()               # buttons that have worked
+        self._contacts = {}                 # of each button: presses, bad ones
 
         self._out = queue.Queue(maxsize=8)
         self._stop = threading.Event()
@@ -158,7 +192,7 @@ class Link:
             if headers:
                 data += message(HEADERS, headers)
             data = pad(data + message(PICTURE, picture, sequence))
-            self._sent[sequence] = [time.perf_counter(), len(data), 0.0]
+            self._sent[sequence] = [time.perf_counter(), len(data), 0.0, self.beat.begun]
         if not self._send(data):
             with self.lock:
                 self._sent.pop(sequence, None)
@@ -252,11 +286,20 @@ class Link:
     def _read(self, port, broken):
         buffer = b""
         hello_at = 0.0
+        heard_at, silent = time.perf_counter(), False
         while not self._stop.is_set() and not broken.is_set():
             if not self.connected and time.perf_counter() - hello_at > 1.0:
                 hello_at = time.perf_counter()
                 self._send(pad(message(HELLO)))
-            buffer += port.read(max(1, port.in_waiting))
+            data = port.read(max(1, port.in_waiting))
+            # The speaker's log has several lines per second.
+            if data:
+                heard_at, silent = time.perf_counter(), False
+            elif self.connected and not silent and time.perf_counter() - heard_at > SILENCE:
+                silent = True
+                log.warning("The speaker does not answer any more. Unplug it and plug it in again. If this "
+                            "happens often, flash the current firmware")
+            buffer += data
             *lines, buffer = buffer.split(b"\n")
             for line in lines:
                 self._line(line)
@@ -282,11 +325,12 @@ class Link:
                 entry = self._sent.get(int(words[1]))
                 if entry:
                     entry[2] = now
-                    # The first of several waits for the others before it.
-                    taken = now - entry[0]
-                    self.transfer.add(min(0.1, taken))
+                    self.transfer.add(min(0.1, now - entry[0]))
+                    # It could only set off when the one before had arrived.
+                    taken = now - max(entry[0], self._arrived)
+                    self._arrived = now
                     if entry[1] > 4000:
-                        self.rate.add(entry[1] / max(0.001, taken))
+                        self.rate.add(min(1_200_000, entry[1] / max(0.001, taken)))
         elif kind == "D":
             self._shown(now, [int(w) for w in words[1:]])
         elif kind == "B":
@@ -296,6 +340,8 @@ class Link:
                 wired = {"GND": " (wired to GND)", "3V3": " (wired to 3.3 V)"}
                 log.info("Button %s works%s", name, wired.get("".join(words[3:4]), ""))
             self.events.put(("button", name, pressed))
+            if not pressed:
+                self._contact(name, *(int(w) for w in words[4:6]))
         elif kind == "K":
             self.events.put(("knob", int(words[1])))
         elif kind == "N":
@@ -304,6 +350,18 @@ class Link:
         elif kind == "H":
             self._hello([int(w) for w in words[1:]])
         self.wake.set()
+
+    def _contact(self, name, held=None, closed=None):
+        """A press is over. Older firmware does not say how it was."""
+        self.events.put(("contact", name, held, closed))
+        if closed is None:
+            return
+        presses, bad = self._contacts.get(name, (0, 0))
+        presses, bad = presses + 1, bad + (not good_contact(held, closed))
+        if bad == 3 and presses <= 10:      # so it is said only once
+            log.warning("Button %s has a bad contact. What to do about it: see Buttons in pc/README.md",
+                        name)
+        self._contacts[name] = presses, bad
 
     def _shown(self, now, numbers):
         sequence, _, total, ok = numbers[:4]
@@ -317,12 +375,14 @@ class Link:
         self.failed += 1 - ok
         if not ok:
             self.lost_headers = True
-        elif len(numbers) >= 6:
-            self.beat.feedback(numbers[4] / 1e6, numbers[5] / 1e6)
-        elif entry and entry[2]:
-            # Older firmware. How long did the picture wait for the screen?
-            waited = now - total / 1e6 - entry[2]
-            self.beat.feedback(waited - 0.004, self.drawing.value + 0.0005)
+        elif entry:
+            begun, moved = entry[3]
+            if len(numbers) >= 6:
+                self.beat.feedback(numbers[4] / 1e6, numbers[5] / 1e6, entry[0] - begun, moved)
+            elif entry[2]:
+                # Older firmware. How long did the picture wait for the screen?
+                waited = now - total / 1e6 - entry[2]
+                self.beat.feedback(waited - 0.004, self.drawing.value + 0.0005, entry[0] - begun, moved)
 
     def _hello(self, numbers):
         protocol, width, height, self.max_picture = numbers[:4]

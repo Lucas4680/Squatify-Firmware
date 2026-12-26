@@ -32,6 +32,11 @@ static const char *TAG = "DISPLAY";
 // Below everything that handles audio and USB: a late picture is harmless.
 #define DISPLAY_TASK_PRIORITY   3
 
+// The part of the unpacking on the other core shares it with the task that
+// prints the log once a second (5). That takes 50 ms, most of it spent waiting
+// for the UART, and must not hold up a picture. The sound stays far ahead.
+#define RIGHT_TASK_PRIORITY     6
+
 // Memory to leave for the rest of the firmware. Unpacking takes about 10 KB
 // for each of the two parts, only while a picture is being shown.
 #define MEMORY_TO_LEAVE         (64 * 1024)
@@ -64,6 +69,13 @@ static TaskHandle_t s_right_task = NULL;
 static SemaphoreHandle_t s_right_may = NULL;        // memory for one more strip is free
 static SemaphoreHandle_t s_right_done = NULL;       // one more strip is finished
 static volatile bool s_give_up = false;
+
+// Strips of the last picture that are still on their way to the panel. The
+// next picture is unpacked meanwhile, which saves several milliseconds.
+static int s_on_wire = 0;
+
+// Which strip memory a picture begins with: they take turns.
+static int s_first_memory = 0;
 
 static picture_t s_pictures[JPEG_BUFFERS];
 static size_t s_picture_bytes = 0;
@@ -275,7 +287,7 @@ static bool part_unpack(part_t *part, int strip)
         return false;
     }
 
-    reduce_colours(part, panel_strip(strip));
+    reduce_colours(part, panel_strip(s_first_memory + strip));
 
     return true;
 }
@@ -322,12 +334,34 @@ typedef struct {
 } show_info_t;
 
 
+// Wait for the oldest strip on its way. After the last one of a picture, the
+// panel is free for the next.
+static void strip_arrived(void)
+{
+    panel_wait_strip();
+
+    if (--s_on_wire == 0) {
+        panel_end();
+    }
+}
+
+
+static void finish_picture(void)
+{
+    while (s_on_wire > 0) {
+        strip_arrived();
+    }
+}
+
+
 // Unpack a picture and send it to the panel.
 //
 // This task unpacks the left part and sends the strips, the other task
 // unpacks the right part. There is memory for three strips, so both can be
 // ahead of the panel a little. When a part turns out to be damaged, the rest
 // of the picture is left out and the panel keeps showing what it has there.
+//
+// Returns while the last strips are still being sent: see finish_picture().
 static bool show(const uint8_t *data, size_t left_bytes, size_t right_bytes, uint8_t options,
                  show_info_t *info)
 {
@@ -339,12 +373,6 @@ static bool show(const uint8_t *data, size_t left_bytes, size_t right_bytes, uin
 
     int may = 0;                // strips the right part was allowed to unpack
     int sent = 0;
-    int arrived = 0;
-
-    while (may < PANEL_STRIP_BUFFERS) {
-        xSemaphoreGive(s_right_may);
-        may++;
-    }
 
     xTaskNotifyGive(s_right_task);
 
@@ -352,13 +380,14 @@ static bool show(const uint8_t *data, size_t left_bytes, size_t right_bytes, uin
 
     for (int strip = 0; strip < PANEL_STRIPS; strip++) {
 
-        // Wait until the memory for this strip is free.
-        if (ok && strip >= PANEL_STRIP_BUFFERS) {
-            panel_wait_strip();
-            arrived++;
+        // Wait until the memory for this strip is free. Until this picture
+        // begins, the strips on the wire are those of the one before.
+        while (ok && strip - sent + s_on_wire >= PANEL_STRIP_BUFFERS) {
+            strip_arrived();
         }
 
-        if (may <= strip) {
+        while (may < PANEL_STRIPS &&
+               (may <= strip || may - sent + s_on_wire < PANEL_STRIP_BUFFERS)) {
             xSemaphoreGive(s_right_may);
             may++;
         }
@@ -388,19 +417,17 @@ static bool show(const uint8_t *data, size_t left_bytes, size_t right_bytes, uin
         }
 
         while (sent <= strip) {
-            panel_send_strip(sent);
+            panel_send_strip(s_first_memory + sent);
+            s_on_wire++;
             sent++;
         }
     }
 
-    while (arrived < sent) {
-        panel_wait_strip();
-        arrived++;
+    if (sent == 0) {
+        finish_picture();
     }
 
-    if (sent > 0) {
-        panel_end();
-    }
+    s_first_memory = (s_first_memory + sent) % PANEL_STRIP_BUFFERS;
 
     part_close(&s_left);
 
@@ -459,7 +486,11 @@ static void display_task(void *arg)
 
         picture_t *picture = NULL;
 
-        xQueueReceive(s_ready, &picture, pdMS_TO_TICKS(100));
+        // Go straight on to the next picture if it is there already.
+        if (xQueueReceive(s_ready, &picture, 0) != pdTRUE) {
+            finish_picture();
+            xQueueReceive(s_ready, &picture, pdMS_TO_TICKS(100));
+        }
 
         if (picture != NULL) {
             show_picture(picture);
@@ -570,7 +601,7 @@ esp_err_t display_init(void)
     // The audio processing runs on core 1 at a much higher priority, and
     // leaves enough time there for half of the unpacking.
     if (xTaskCreatePinnedToCore(right_task, "display_right", DISPLAY_TASK_STACK, NULL,
-                                DISPLAY_TASK_PRIORITY, &s_right_task, 1) != pdPASS) {
+                                RIGHT_TASK_PRIORITY, &s_right_task, 1) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 

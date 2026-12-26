@@ -21,20 +21,24 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 
 import numpy as np
 
+from .drops import NEVER, STEP, DropFinder
+from .kind import Kind, KindFinder
+from .memory import Memory, Shelf
 from .motion import Follower, smooth
+from .rhythm import ALL, CRACK, LOW, Bars, Locator, Rhythm, band_matrix
+from .story import PARTS, Story
+from .tone import Tone
 
 log = logging.getLogger("audio")
 
 BANDS = 64          # what the visualizer reads
 BARS = 80           # the fine spectrum along the bottom of the screen
 RING_SECONDS = 3.0
-HOP = 0.005         # beat detection looks every 5 ms
 
-NEVER = 99.0
 SILENCE = 0.0004    # level below which nothing is playing, about -68 dB
 
 
@@ -70,6 +74,31 @@ class Music:
     bar: int = 0            # goes up about every four kicks
     accent: bool = False
     silent: bool = True
+    # the beat
+    bpm: float = 0.0            # 0 while it is not known
+    beat: float = 0.0           # counts beats and runs on evenly between them
+    beat_sure: float = 0.0      # 0 to 1
+    one: float = 0.0            # where in the bar, 0 to 4: 0 is "the one"
+    one_sure: float = 0.0
+    # the drop
+    drop_in: float = NEVER      # seconds until the next one, if that can be told
+    drop_in_sure: float = 0.0   # above 0.8 a picture may act on it without waiting for the sound
+    next_beats: float = 0.0     # what drop_beats, drop_rank and drop_power are going to be then,
+    next_rank: float = 1.0      # if that is known
+    next_power: float = 1.0
+    drop_beat: float = -1.0     # beats since the last one began, 0 on its first kick, -1 before the first one
+    drops: int = 0              # how many there were in this song
+    drop_beats: float = 0.0     # how many beats this one will go on, 0 if that is not known
+    drop_rank: float = 1.0      # how big it is among the drops of this song, 1 for the biggest
+    # the song
+    part: str = "none"          # none (silence), calm, groove, build, hush or drop
+    part_beats: float = 0.0     # beats since it began
+    rise: float = 0.0           # how far a build-up has come, only ever growing
+    fill: float = 0.0           # the drums stumble: a fill, a stop, a gap
+    lead: float = 0.5           # how high the melody is
+    lead_on: float = 0.0        # and how clearly there is one
+    chord: np.ndarray = field(default_factory=lambda: np.zeros(12, np.float32))     # C, C#, ... 0 to 1
+    kind: Kind = field(default_factory=Kind)
 
 
 # ------------------------------------------------------------------ recording
@@ -335,10 +364,12 @@ class Detector:
 
 class Analyser:
     SHAPE_SIZE = 1024       # window of the beat detection
+    LEAST = dict(peak=1e-3, slow_peak=5e-4, low_peak=1e-3, low_slow_peak=5e-4, treble_peak=1e-3)
 
-    def __init__(self, rate):
+    def __init__(self, rate, shelf=None):
+        """shelf: where songs are remembered, or None."""
         self.rate = rate
-        self.hop = int(rate * HOP)
+        self.hop = int(rate * STEP)
         self.done = 0               # sample number analysed so far
         self.time = 0.0             # the same in seconds
         self.ahead = None           # of the clock of the pictures
@@ -347,10 +378,33 @@ class Analyser:
         self.fine = BandReader(rate, np.geomspace(38, 15000, BARS + 1))
         self.band_ref = 1e-3
         self.bar_ref = 1e-3
+        self.colour = np.zeros(BARS, np.float32)        # the fine spectrum, not yet scaled
         self.audible = Follower(0.0, 0.06, 0.25)
         self.band_mean = np.zeros(BANDS, np.float32)
 
         self.window = lopsided_window(self.SHAPE_SIZE, 240)
+        self.rise_bands = band_matrix(rate, self.SHAPE_SIZE, np.geomspace(30, 16000, 25)).T
+        self.rise_levels = np.zeros((3, 24), np.float32)
+        self.rise_ref = 1e-3
+        self.beat_weight = np.repeat([1.5, 1.25, 2.0, 0.25], [4, 10, 6, 4]).astype(np.float32)
+        self.rhythm = Rhythm(self.hop / rate)
+        self.locator = Locator(rate)
+        self.one = Bars()
+        self.finder = DropFinder(self.rhythm, self.one)
+        self.story = Story(self.rhythm, self.one, self.finder)
+        self.tone = Tone(rate)
+        self.kind = KindFinder()
+        self.memory = Memory(self.hop / rate, shelf)
+        self.known = -1             # number of the drop as the memory counts them
+        self.recalled = 0.0         # when the beat was last compared with the memory
+        self.noted = 0.0            # when the beat was last written down
+        self.ring = None
+        self.new_rises = None
+        self.beat_sum = np.zeros(BARS, np.float32)      # spectrum of the current beat
+        self.beat_count = 0
+        self.beat_kick = 0.0
+        self.hit_top = np.full(2, 0.5)
+        self.eighth = 0             # of a beat: how far the drums were looked at
         freqs = np.arange(self.SHAPE_SIZE // 2 + 1) * rate / self.SHAPE_SIZE
         self.ranges = [
             slice(int(np.searchsorted(freqs, lo)), int(np.searchsorted(freqs, hi)))
@@ -369,25 +423,14 @@ class Analyser:
         self.hats = deque(maxlen=1)
 
         # Loudness over different spans of time, and what follows from it.
-        self.fast = 0.0
-        self.slow = 0.0
-        self.peak = 1e-3
-        self.slow_peak = 5e-4
-        self.low_fast = 0.0
-        self.low_slow = 0.0
-        self.low_peak = 1e-3
-        self.low_slow_peak = 5e-4
-        self.treble_slow = 0.0
-        self.treble_peak = 1e-3
+        self.fresh = 0.0            # until when a new song is still finding its loudness
+        self.fast = self.slow = 0.0
+        self.low_fast = self.low_slow = self.treble_slow = 0.0
+        vars(self).update(self.LEAST)       # the loudest each of them was
         self.kick_rate = 0.0
         self.snare_rate = 0.0
         self.drive = 0.0
 
-        self.no_bass = 0.0          # how long the bass has been away
-        self.with_bass = 0.0
-        self.build = 0.0
-        self.hush_from = None
-        self.back_at = -NEVER       # when sound came back after a hush
         self.drop_at = -NEVER
         self.drop_power = 0.0
         self.drops = 0
@@ -396,37 +439,72 @@ class Analyser:
         self.bar_at = 0.0
         self.quiet_for = NEVER
 
-    def new_song(self):
-        """Make room for a song that is quieter than the last one."""
-        for name in ("peak", "slow_peak", "low_peak", "low_slow_peak", "treble_peak"):
-            setattr(self, name, getattr(self, name) * 0.5)
-        self.no_bass = self.with_bass = self.build = 0.0
-        self.hush_from = None
+    def new_song(self, key=None, position=None):
+        self.close()
+        self.memory.new_song(key, position)
+        self.known = -1
+        self.recalled = 0.0
+        # The last song may have been a lot louder: find out anew what loud is.
+        # The title often changes a moment before the sound does.
+        self.fresh = self.time + 1.5
         self.drops = 0
+        self.rhythm.forget()
+        self.one.forget()
+        self.finder.new_song()
+        self.story.new_song()
+        self.kind.new_song()
+
+    def place(self, position):
+        """The player says how many seconds into the song it is."""
+        left = self.memory.place(position)
+        if left is None:
+            return
+        # It has jumped, so the old beat is of no use, and a drop is over,
+        # unless it is one at the new place.
+        self.rhythm.forget(same_song=True)
+        self.one.forget()
+        if self.drop_at < left:
+            self.story.new_song()
+        self.known = -1
+        if position < 5:                        # the song begins once more
+            self.finder.new_song()
+        else:
+            self.finder.jumped()
+
+    @property
+    def just_joined(self):
+        """Has it only begun to listen a moment ago, in the middle of the song?"""
+        began, ago = self.memory.notes.joined
+        return began > 15.0 and ago < 20.0
+
+    def close(self):
+        """The song is over: write down what is known about it."""
+        self.memory.notes.kind = astuple(self.kind.found)
+        self.memory.close()
 
     # -- one step of 5 ms
 
-    def _step(self, sound):
-        dt = HOP
+    def _step(self, levels, rms):
+        dt = STEP
         now = self.time
-
-        spectrum = np.abs(np.fft.rfft(sound * self.window))
-        power = spectrum * spectrum
-        low, body, crisp, air = (math.sqrt(float(power[r].sum())) for r in self.ranges)
-        recent = sound[-self.hop * 2:]
-        rms = math.sqrt(float(recent @ recent) / len(recent))
+        low, body, crisp, air = levels
 
         # Loudness, and the loudest it has been in the last half minute or so.
+        quick = 1.0
+        if now < self.fresh:                # let go of the last song
+            quick = 5.0
+            for name, least in self.LEAST.items():
+                setattr(self, name, max(0.97 * getattr(self, name), least))
         self.fast += (rms - self.fast) * (0.35 if rms > self.fast else 0.05)
-        self.slow += (rms - self.slow) * 0.005
+        self.slow += (rms - self.slow) * 0.005 * quick
         self.peak = max(self.peak * 0.99985, self.fast, 5e-4)
         self.slow_peak = max(self.slow_peak * 0.99993, self.slow, 2e-4)
         self.low_fast += (low - self.low_fast) * (0.5 if low > self.low_fast else 0.08)
-        self.low_slow += (low - self.low_slow) * 0.006
+        self.low_slow += (low - self.low_slow) * 0.006 * quick
         self.low_peak = max(self.low_peak * 0.99985, self.low_fast, 5e-4)
         self.low_slow_peak = max(self.low_slow_peak * 0.99993, self.low_slow, 2e-4)
-        treble = crisp + 0.7 * air
-        self.treble_slow += (treble - self.treble_slow) * 0.004
+        self.treble = crisp + 0.7 * air
+        self.treble_slow += (self.treble - self.treble_slow) * 0.004 * quick
         self.treble_peak = max(self.treble_peak * 0.9998, self.treble_slow, 2e-4)
         self.quiet_for = 0.0 if rms > SILENCE else self.quiet_for + dt
 
@@ -476,11 +554,6 @@ class Analyser:
         self._follow_song(now, dt)
 
     def _follow_song(self, now, dt):
-        bass = self.low_slow / self.low_slow_peak
-        loudness = self.slow / self.slow_peak
-        treble = self.treble_slow / self.treble_peak
-        bass_now = self.low_fast > 0.45 * self.low_peak
-
         self.kick_rate *= 1 - dt / 2.0          # hits in about two seconds
         self.snare_rate *= 1 - dt / 2.0
         weight = min(1.0, 2.2 * self.low_slow / max(self.slow, 1e-6))
@@ -491,46 +564,92 @@ class Analyser:
             self.bar += 1
             self.bar_at = now
 
-        # Sudden silence in the middle of loud music.
-        if self.hush_from is None:
-            if self.fast < 0.07 * self.peak and loudness > 0.35 and self.with_bass + 4 * self.build > 0.5:
-                self.hush_from = now
-        elif self.fast > 0.25 * self.peak or now - self.hush_from > 1.6:
-            if self.fast > 0.25 * self.peak and now - self.hush_from > 0.15:
-                self.back_at = now
-            self.hush_from = None
+        found = self.finder.step(self, now, float(self.new_rises[self.step_index, ALL]))
+        known = self.memory.due(now, self.quiet_for == 0.0)
+        if known is not None:
+            began, power = self.memory.drop(known)
+            self.finder.dropped(now, power)
+            self._begin_drop(now, began, power, known)
+        elif found and not self.memory.covers(now):
+            self._dropped(now, *found)
 
-        # The bass comes in after a silence, a build-up or a long break.
-        if bass_now:
-            if now - self.back_at < 0.12 or (self.no_bass > 3.0 and self.build > 0.25):
-                self._drop(now, 1.0)
-            elif self.no_bass > 5.0 and self.drops + self.with_bass > 0 and loudness > 0.4:
-                self._drop(now, 0.5)
+    def _dropped(self, now, power, one):
+        """one: the first beat of the bar it began on, if that is known."""
+        began, clear = self._last_onset()
+        if one is not None and (abs(began - one) > 0.045 or not clear):
+            began = one
+        self._begin_drop(now, began, power)
 
-        if bass < 0.34:
-            self.no_bass += dt
-            self.with_bass = max(0.0, self.with_bass - 2 * dt)
-        elif bass > 0.50:
-            self.no_bass = 0.0
-            self.with_bass = min(6.0, self.with_bass + dt)
+    def _begin_drop(self, now, began, power, known=-1):
+        self.known = known
+        self.story.drop(began, power, now)
+        if self.memory.notes.begin is not None and not self.memory.notes.full:
+            self.memory.notes.drops.append((began, power, self.rhythm.period))
+        # Pictures that see it late still get to see the beginning.
+        self.drop_at, self.drop_power = max(began, now - 0.10), power
+        if power == 1.0:
+            self.drops += 1
+        self.bar_kicks = 1
 
-        # A build-up: no bass, but the rest stays busy or grows.
-        building = self.no_bass > 2.0 and treble > 0.45 and self.quiet_for == 0.0
-        aim = 0.0
-        if building:
-            aim = min(1.0, (self.no_bass - 2.0) / 7.0) * min(1.0, (treble - 0.45) / 0.35)
-        self.build += (aim - self.build) * (0.004 if aim > self.build else 0.03)
+    def _last_onset(self):
+        """When the hit began that brought the bass, looking back a little,
+        and whether that was easy to tell."""
+        rows = self.new_rises[:self.step_index + 1]
+        rows = np.concatenate([self.rhythm.history.last(36), rows])[-36:]
+        strength = rows[:, 0] * 0.5 + rows[:, LOW]
+        strength = np.convolve(strength, np.ones(3) / 3, "same")
+        k = int(np.argmax(strength))
+        about = self.time - (35 - k) * self.rhythm.row - 0.004
+        found = self._pinpoint(about, 0.03, 0.02)
+        return min(self.time, found[0] if found else about), bool(found and found[1] > 0.5)
 
-    def _drop(self, now, power):
-        self.no_bass = 0.0
-        self.back_at = -NEVER
-        if now - self.drop_at > 6.0:
-            self.drop_at = now
-            self.drop_power = power
-            if power == 1.0:
-                self.drops += 1
-            self.build = 0.0
-            self.bar_kicks = 1
+    def _listen(self, ring, steps):
+        """The new sound, in steps of 5 ms."""
+        self.new_rises = None
+        if steps <= 0:
+            return
+        size, hop = self.SHAPE_SIZE, self.hop
+        sound = ring.read(self.done + steps * hop, size + (steps - 1) * hop)
+        pieces = np.lib.stride_tricks.sliding_window_view(sound, size)[::hop]
+        spectra = np.fft.rfft(pieces * self.window, axis=1)
+        power = spectra.real ** 2 + spectra.imag ** 2
+        levels = np.sqrt(np.stack([power[:, r].sum(1) for r in self.ranges], 1)).tolist()
+        recent = pieces[:, -hop * 2:]
+        rms = np.sqrt((recent * recent).mean(1)).tolist()
+        self.new_rises = self._rises(power)
+        for self.step_index, (level, loud) in enumerate(zip(levels, rms)):
+            self.done += hop
+            self.time = self.done / self.rate
+            self._step(level, loud)
+        self.rhythm.add(self.new_rises, self.time)
+
+    def _rises(self, power):
+        """How much louder than 10 to 15 ms ago: everything together, kicks,
+        snares and hi-hats."""
+        level = np.sqrt(power @ self.rise_bands)
+        fade = 0.97 if self.time < self.fresh else 1.0
+        self.rise_ref = max(self.rise_ref * (0.99985 * fade) ** len(level), float(level.max()), 1e-3)
+        level = np.log1p(level * (200 / self.rise_ref))
+        rows = np.concatenate([self.rise_levels, level])
+        rise = np.maximum(0, rows[3:] - np.maximum(rows[1:-2], rows[:-3]))
+        # In a lot of music everything else makes room for the kick.
+        fall = np.maximum(0, np.minimum(rows[1:-2], rows[:-3]) - rows[3:])
+        self.rise_levels = rows[-3:]
+        return np.stack([rise.sum(1), rise[:, :6].sum(1), rise[:, 7:20].sum(1), rise[:, 20:].sum(1),
+                         rise @ self.beat_weight + 2.0 * fall[:, 8:20].sum(1)], 1)
+
+    def _pinpoint(self, time, before=0.05, after=None):
+        """When exactly the hit near this time began, and how clear it was,
+        0 to 1. None without one."""
+        after = before if after is None else after
+        around = self.locator.AROUND
+        end = min(round((time + after + 0.03) * self.rate), self.ring.total)
+        count = round((before + after + 0.03 + around / 2) * self.rate)
+        start = (end - count) / self.rate
+        found = self.locator.find(self.ring.read(end, count), time - before - start, time + after - start)
+        if found is None:
+            return None
+        return start + found[0], min(1.0, found[1] / 6.0)
 
     # -- once per picture
 
@@ -541,16 +660,119 @@ class Analyser:
         end = ring.total - int(delay * self.rate)
         if end - self.done > self.rate:         # the app was held up
             self.done = end - int(0.1 * self.rate)
-        while self.done + self.hop <= end:
-            self.done += self.hop
-            self.time = self.done / self.rate
-            self._step(ring.read(self.done, self.SHAPE_SIZE))
+        self.ring = ring
+        self._listen(ring, (end - self.done) // self.hop)
 
         ahead = end / self.rate - at
         if self.ahead is None or abs(ahead - self.ahead) > 0.08:
             self.ahead = ahead
         self.ahead += (ahead - self.ahead) * min(1.0, dt)
-        return self._describe(ring.read(end, 4096), at + self.ahead, dt)
+        now = at + self.ahead
+        self.memory.update(self)
+        r = self.rhythm
+        if self.memory.sure and abs(now - self.recalled) > 2:
+            self._recall(now)
+        r.update(now, dt, self._pinpoint)
+        if r.jumped:
+            self.one.shift(r.jumped)
+        if r.relaid:
+            r.relaid = False
+            self.one.forget()
+            self.story.relaid()
+        for number, moment in r.beats:
+            self._beat_done(number, moment)
+        if r.period:
+            self._follow_drums()
+        self.story.update(now, dt, self)
+        m = self._describe(ring.read(end, 4096), now, dt)
+        self.tone.update(ring, end, dt, self.audible.value)
+        self.kind.update(dt, self)
+        return self._tell(m, now)
+
+    def _beat_done(self, number, moment):
+        """Beat number has just begun, so everything about the one before it
+        is known."""
+        r = self.rhythm
+        ago = int((r.newest - moment) / r.row)
+        rows = r.history.last(min(r.history.rows, int(r.period / r.row) + ago + 8))
+        near = rows[-ago - 6:len(rows) - ago + 7]
+        if self.beat_count:
+            self.one.beat(number - 1, self.beat_kick, self.beat_sum / self.beat_count, self.tone.beat())
+        self.beat_kick = float(near[:, LOW].max())
+        self.beat_sum = np.zeros(BARS, np.float32)
+        self.beat_count = 0
+
+    def _follow_drums(self):
+        """Eighths of a beat that are complete: which drums were in them?"""
+        r = self.rhythm
+        half = r.period / 16
+        last = math.floor(r.at(r.newest - half - 0.015) * 8)
+        if abs(last - self.eighth) > 16:            # the beats were numbered anew
+            self.eighth = last - 1
+        while self.eighth < last:
+            self.eighth += 1
+            ago = (r.newest - 0.01 - r.when(self.eighth / 8)) / r.row
+            near = r.history.last(max(1, round(2 * half / r.row)), max(0, round(ago - half / r.row)))
+            loudest = near.max(0)[[LOW, CRACK]]
+            self.hit_top = np.maximum(self.hit_top * 0.9994, loudest)
+            kick, snare = loudest / np.maximum(self.hit_top, 0.3)
+            self.story.drums(self.eighth, float(kick), float(snare))
+
+    def _recall(self, now):
+        """The song played before. Take the beat from then, unless it is known
+        just as well already."""
+        r = self.rhythm
+        first_time, self.recalled = self.recalled == 0, now
+        if first_time and len(self.memory.song.kind) == len(astuple(self.kind.kind)):
+            self.kind.recall(self.memory.song.kind)
+        beat = self.memory.beat(now)
+        if beat is None:
+            return
+        period, moment, to_one, length = beat
+        away = r.at(moment) - round(r.at(moment))
+        same = r.period and abs(r.period / period - 1) < 0.004 and abs(away) < 0.06
+        if not same:
+            r.recall(period, moment)
+            self.story.relaid()
+        if not same or self.one.sure < 0.8:
+            self.one.recall(round(r.at(moment)) + to_one, length)
+
+    def _note(self, m, now):
+        """Write down what is found out about the song, for the next time."""
+        r, notes = self.rhythm, self.memory.notes
+        if notes.begin is None or notes.full:
+            return
+        part = PARTS.index(m.part)
+        if not notes.parts or notes.parts[-1][1] != part:
+            began = now - m.part_beats * r.period if r.period else now
+            # Some parts are noticed late: what was noted since is wrong.
+            while notes.parts and notes.parts[-1][0] > began - 0.2:
+                notes.parts.pop()
+            if not notes.parts or notes.parts[-1][1] != part:
+                notes.parts.append((max(began, notes.begin), part))
+        if abs(now - self.noted) > 2 and r.period and r.heard > 15 and r.sure > 0.8 and self.one.sure > 0.7:
+            self.noted = now
+            notes.kind = astuple(self.kind.found)
+            notes.grid.append((r.mark, r.number, r.period, self.one.first, self.one.length))
+
+    def _tell(self, m, now):
+        """What the other modules found out."""
+        r, s = self.rhythm, self.story
+        m.bpm, m.beat, m.beat_sure = r.bpm, r.shown, r.sure
+        m.one, m.one_sure = (r.shown - self.one.first) % self.one.length, self.one.sure
+        m.drop_in, m.drop_in_sure = s.drop_in, s.drop_in_sure
+        m.drop_beat = max(0.0, r.shown - s.drop_beat) if s.drop_beat is not None else -1.0
+        m.drops = s.drops
+        m.part, m.part_beats = s.part, max(0.0, r.shown - s.part_from)
+        m.rise, m.fill = s.rise, s.fill
+        m.lead, m.lead_on = self.tone.lead, self.tone.lead_on
+        m.chord = self.tone.chord.value.astype(np.float32)
+        m.kind = self.kind.kind
+        m.drop_rank = s.drop_power or 1.0
+        if self.memory.sure:
+            self.memory.tell(m, now, self.known, r)
+        self._note(m, now)
+        return m
 
     @staticmethod
     def _fading(hits, now, fall):
@@ -580,15 +802,17 @@ class Analyser:
         v = 0.85 * x + 0.75 * np.maximum(0.0, x - 1.15 * self.band_mean)
         m.spec = (np.minimum(1.25, 1.12 * v ** 0.72) * audible).astype(np.float32)
 
-        fine = self.fine.read(power)
+        fine = self.colour = self.fine.read(power)
         self.bar_ref = max(self.bar_ref * slower, float(np.sort(fine)[-4:].mean()), 3e-4)
         m.bars = (np.minimum(1.0, (fine / self.bar_ref) ** 0.95) * audible).astype(np.float32)
+        self.beat_sum += 20 * np.log10(fine / self.bar_ref + 3e-3)
+        self.beat_count += 1
 
         # A gentle song stays gentle however loud it is; drums and bass drive.
         loudness = min(1.0, self.slow / self.slow_peak)
         m.dropT = min(NEVER, max(0.0, now - self.drop_at))
         m.energy = loudness * (0.40 + 0.62 * self.drive)
-        m.energy = max(m.energy, 0.95 * self.build)
+        m.energy = max(m.energy, 0.95 * self.finder.build)
         if m.dropT < 16:
             m.energy += 0.18 * self.drop_power * (1 - m.dropT / 16)
         m.energy = 0.03 if m.silent else float(min(1.2, m.energy))
@@ -602,11 +826,12 @@ class Analyser:
         m.wob = min(1.0, self.low_fast / (0.8 * self.low_peak)) * (1 - 0.62 * m.K)
         m.impact = self.drop_power * math.exp(-3.2 * m.dropT)
         m.drop_power = self.drop_power
-        m.build = self.build if self.build > 0.05 and m.dropT > 1 else 0.0
-        if self.hush_from is not None and self.quiet_for < 1.5:
-            m.hush = max(0.0, now - self.hush_from)
+        build, hush_from = self.finder.build, self.finder.hush_from
+        m.build = build if build > 0.05 and m.dropT > 1 else 0.0
+        if hush_from is not None and self.quiet_for < 1.5:
+            m.hush = max(0.0, now - hush_from)
         m.loud = m.energy > 0.58 and self.drive > 0.35 and m.hush < 0 and m.build < 0.3
-        m.kaleido = self.drops > 0 and self.drops % 2 == 0 and m.dropT < 16 and self.no_bass < 1.0
+        m.kaleido = self.drops > 0 and self.drops % 2 == 0 and m.dropT < 16 and self.finder.no_bass < 1.0
         m.bar = self.bar
         m.accent = self.bar_kicks % 16 == 1
         return m
@@ -617,19 +842,35 @@ class Listener:
 
     def __init__(self, choose_device, delay=0.0):
         self.recorder = Recorder(choose_device)
+        self.shelf = Shelf()
         self.delay = delay
         self._ring = None
         self._analyser = None
+        self._song = None           # the current one, and where in it that was when
 
     def start(self):
         self.recorder.start()
 
     def stop(self):
         self.recorder.stop()
-
-    def new_song(self):
         if self._analyser is not None:
-            self._analyser.new_song()
+            self._analyser.close()
+        self.shelf.close()
+
+    def new_song(self, key=None, position=None):
+        """key: a text that identifies the song, or None. position: seconds
+        into it, if known."""
+        self._song = key, position, time.perf_counter()
+        if self._analyser is not None:
+            self._analyser.new_song(key, position)
+
+    def place(self, position):
+        """Where in the song the player says it is, in seconds. The more often
+        the better, but only while it plays."""
+        if self._song is not None:
+            self._song = self._song[0], position, time.perf_counter()
+        if self._analyser is not None:
+            self._analyser.place(position)
 
     @property
     def quiet_for(self):
@@ -639,6 +880,12 @@ class Listener:
     def update(self, at, dt):
         ring = self.recorder.ring
         if ring is not self._ring:
+            if self._analyser is not None:
+                self._analyser.close()
             self._ring = ring
-            self._analyser = Analyser(ring.rate)
+            self._analyser = Analyser(ring.rate, self.shelf)
+            if self._song is not None:
+                key, position, then = self._song
+                since = time.perf_counter() - then
+                self._analyser.new_song(key, None if position is None else position + since)
         return self._analyser.update(ring, at, dt, self.delay)

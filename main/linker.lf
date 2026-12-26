@@ -10,3 +10,22 @@
 archive: libmain.a
 entries:
     speaker_dsp (noflash)
+
+
+# The same for the parts of the JPEG unpacker that do the work, and for what
+# turns its pixels into those of the screen. Both cores unpack at the same
+# time, next to the sound and the USB, and there is not much time to spare
+# for a picture.
+
+[mapping:jpeg_unpacker]
+archive: libesp_new_jpeg.a
+entries:
+    jpeg_dec_huff (noflash)
+    jpeg_dec_idct (noflash)
+    jpeg_dec_color (noflash)
+    jpeg_dec_process (noflash)
+
+[mapping:display]
+archive: libmain.a
+entries:
+    display (noflash)

@@ -1,4 +1,4 @@
-"""python -m squatify [--preview]"""
+"""python -m squatify [--mirror | --preview | --buttons]"""
 
 import argparse
 import ctypes
@@ -15,9 +15,9 @@ from .punctual import stay_punctual
 log = logging.getLogger("squatify")
 
 
-def set_up_logging():
+def set_up_logging(name="app"):
     cfg.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    file = RotatingFileHandler(cfg.DATA_DIR / "app.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    file = RotatingFileHandler(cfg.DATA_DIR / f"{name}.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     file.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
     handlers = [file]
     if sys.stderr is not None:              # there is none when started by pythonw
@@ -39,20 +39,34 @@ def only_one():
 
 def main():
     parser = argparse.ArgumentParser(prog="squatify", description=__doc__)
+    parser.add_argument("--mirror", action="store_true",
+                        help="show what is on the speaker's screen in a big window, while the app runs as well")
     parser.add_argument("--preview", action="store_true",
                         help="show the screen in a window, with keys as buttons; works without the speaker")
+    parser.add_argument("--buttons", action="store_true",
+                        help="test the buttons: says for every press how good the contact was")
     parser.add_argument("--standby", metavar="FILE",
                         help="save the speaker's standby picture (main/assets/standby.pic) and quit")
     options = parser.parse_args()
 
-    set_up_logging()
+    set_up_logging("mirror" if options.mirror else "app")
     if options.standby:
         from .app import standby_picture
         Path(options.standby).write_bytes(standby_picture())
         return 0
+    if options.mirror:
+        from .mirror import Mirror
+        stay_punctual()
+        Mirror().run()
+        return 0
     if not only_one():
-        log.warning("Squatify is already running")
+        log.warning("Squatify is already running. To quit it, press Ctrl+C in its window, or end "
+                    "Python in the Task Manager")
         return 1
+    if options.buttons:
+        from .buttons import test
+        test(cfg.load()["serial_port"])
+        return 0
 
     log.info("Squatify %s", __version__)
     stay_punctual()

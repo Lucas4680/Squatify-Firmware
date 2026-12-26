@@ -100,9 +100,10 @@ class Words:
         self.since = 0.0 if self.old else self.WAIT
         self.side = side
 
-    def draw(self, c, dt, record, alpha, rgb, flinch=0.0, ghosts=(WHITE, WHITE)):
+    def draw(self, c, dt, record, alpha, rgb, flinch=0.0, ghosts=(WHITE, WHITE), shake=(0.0, 0.0)):
         """record: 0 with the ring, 1 with the record. flinch: how far the
-        coloured shadows of the title jump out on a big hit."""
+        coloured shadows of the title jump out on a big hit. shake: moves
+        all of it, in pixels."""
         self.rgb = rgb
         with_ring, with_record = 1 - smooth(0.0, 0.42, record), smooth(0.55, 1.0, record)
         if self.now and alpha > 0.003:
@@ -115,13 +116,14 @@ class Words:
 
             def come(i, n, a):
                 p = stagger((self.since - self.WAIT) / self.ARRIVE, i, n, 0.66)
-                return self.side * 38 * (1 - p) ** 3, smooth(0, 0.7, p) * a * alpha
+                return self.side * 38 * (1 - p) ** 3 + shake[0], smooth(0, 0.7, p) * a * alpha
 
             if with_ring > 0.003:
-                self._ring(c, self.now, rgb, lambda i, n: come(i, n, with_ring), 14 * (1 - with_ring),
+                self._ring(c, self.now, rgb, lambda i, n: come(i, n, with_ring), 14 * (1 - with_ring) + shake[1],
                            flinch, ghosts)
             if with_record > 0.003:
-                self._record(c, self.now, rgb, lambda i, n: come(i, n, with_record), 10 * (1 - with_record))
+                self._record(c, self.now, rgb, lambda i, n: come(i, n, with_record),
+                             10 * (1 - with_record) + shake[1])
         self.since += dt
 
     @staticmethod
@@ -130,9 +132,9 @@ class Words:
         lines, height = c.text.title(title)
         top, n = round(158 - height), len(lines) + len(below)
         flinch = flinch / 3
-        for i, (picture, y) in enumerate(lines):
+        for i, (picture, x, y) in enumerate(lines):
             dx, a = move(i, n)
-            x, y = LEFT + dx, top + round(y) + dy
+            x, y = LEFT + x + dx, top + round(y) + dy
             if flinch > 0.05:
                 for tint, way in zip(ghosts, (flinch, -flinch)):
                     c.image(picture, x + way, y, 0.72 * a, tint)
@@ -219,26 +221,39 @@ class Rail:
 
 
 class Menu:
-    """The settings: three values and a choice."""
+    """The settings: values and choices. Four rows fit next to the four
+    buttons; if there are more, the list moves up."""
+
+    MOST = 8
 
     def __init__(self):
-        self.values = [Spring(0.0, 0.22) for _ in ROWS]
-        self.chosen = [Spring(0.0, 0.25) for _ in ROWS]
+        self.values = [Spring(0.0, 0.22) for _ in range(self.MOST)]
+        self.chosen = [Spring(0.0, 0.25) for _ in range(self.MOST)]
+        self.top = Spring(0.0, 0.34)
 
-    def draw(self, c, dt, rows, selected, f, accent):
+    def draw(self, c, dt, rows, selected, f, accent, first=0):
         """rows: (icon, name, value from 0 to 1, text) or, for a choice,
-        (icon, name, which one, (first, second))."""
+        (icon, name, which one, (first, second)). first: the row next to the
+        first button."""
         if f <= 0.003:
             for (_, _, value, _), v in zip(rows, self.values):
                 v.jump(value)
             for i, s in enumerate(self.chosen):
                 s.jump(1.0 if i == selected else 0.0)
+            self.top.jump(first)
             return
         c.shade(0.76 * f)
-        for i, (cy, (icon, name, value, text)) in enumerate(zip(ROWS, rows)):
-            p = stagger(f, i, len(ROWS), 0.7)
+        top, last = self.top.to(first, dt), len(ROWS) - 1
+        for i, (icon, name, value, text) in enumerate(rows):
+            place = i - top
             here = self.chosen[i].to(1.0 if i == selected else 0.0, dt)
-            a, x = smooth(0, 1, p) * mix(0.55, 1.0, here), 48 - 22 * (1 - p) ** 2
+            there = smooth(-0.75, -0.05, place) * smooth(last + 0.75, last + 0.05, place)
+            if there <= 0.003:
+                self.values[i].to(value, dt)
+                continue
+            cy = mix(ROWS[0], ROWS[-1], place / last)
+            p = stagger(f, clamp(place, 0, last), len(ROWS), 0.7)
+            a, x = smooth(0, 1, p) * mix(0.55, 1.0, here) * there, 48 - 22 * (1 - p) ** 2
             rgb = tuple(mix(1.0, v, here) for v in accent)
             v = self.values[i].to(value, dt)
             c.icon(icon, x - 21, cy, 22, rgb, a, 1 + 0.10 * here)
@@ -249,6 +264,9 @@ class Menu:
             c.label(name, x, cy - 9, 15, 600, alpha=a)
             c.label(text, x + W - 66, cy - 9, 14, 500, tuple(mix(g, 1.0, here) for g in GREY), a, "right")
             c.bar(x, cy + 8, W - 66, 5, v, rgb, a, 0.22)
+        # There is more above or below.
+        for name, y, there in (("up", 4, top), ("down", H - 4, len(rows) - len(ROWS) - top)):
+            c.icon(name, W / 2 + 15, y, 12, GREY, 0.8 * f * clamp(there))
 
     @staticmethod
     def _choice(c, x, cy, v, names, rgb, a):
